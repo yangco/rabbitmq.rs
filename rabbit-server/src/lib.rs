@@ -5,3 +5,5 @@
 //! thin entrypoint over this crate.
 
 pub mod connection;
+
+pub use connection::writer::{ConnectionWriter, WriterMessage};
