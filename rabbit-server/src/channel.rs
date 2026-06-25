@@ -163,14 +163,14 @@ impl Channel {
                 );
             }
             AmqpMethod::QueueBind(QueueBindArgs {
-                queue, exchange, routing_key, ..
+                queue, exchange, routing_key, arguments, ..
             }) => {
                 state
                     .broker
                     .write()
                     .unwrap()
                     .meta
-                    .bind(&queue, &exchange, &routing_key);
+                    .bind(&queue, &exchange, &routing_key, arguments);
                 write_method(state, AmqpMethod::QueueBindOk);
             }
             AmqpMethod::BasicConsume(BasicConsumeArgs {
@@ -361,7 +361,13 @@ fn route_and_publish(
 ) {
     let actors = {
         let broker = state.broker.read().unwrap();
-        broker.route_actors(&exchange, &routing_key)
+        let headers = message
+            .properties
+            .headers
+            .as_ref()
+            .cloned()
+            .unwrap_or_default();
+        broker.route_actors_with_headers(&exchange, &routing_key, &headers)
     };
     for q in actors {
         let _ = q.send_message(QueueMessage::Publish {

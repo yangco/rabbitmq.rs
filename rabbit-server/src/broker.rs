@@ -60,4 +60,19 @@ impl Broker {
             .filter_map(|name| self.queue_actors.get(&name).cloned())
             .collect()
     }
+
+    /// Like `route_actors` but also routes headers exchanges via the message
+    /// `headers` table. Non-headers exchanges ignore `headers`.
+    pub fn route_actors_with_headers(
+        &self,
+        exchange: &str,
+        routing_key: &str,
+        headers: &amqp_codec::domain::FieldTable,
+    ) -> Vec<ActorRef<QueueMessage>> {
+        self.meta
+            .route_with_headers(exchange, routing_key, headers)
+            .into_iter()
+            .filter_map(|name| self.queue_actors.get(&name).cloned())
+            .collect()
+    }
 }

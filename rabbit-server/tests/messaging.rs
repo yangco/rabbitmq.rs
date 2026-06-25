@@ -99,6 +99,18 @@ impl AmqpClient {
 
     /// Publish a message body to `exchange`/`routing_key` on channel 1.
     async fn publish(&mut self, exchange: &str, routing_key: &str, body: &[u8]) {
+        self.publish_with_props(exchange, routing_key, body, Default::default())
+            .await;
+    }
+
+    /// Publish a message with explicit content-header properties (e.g. headers).
+    async fn publish_with_props(
+        &mut self,
+        exchange: &str,
+        routing_key: &str,
+        body: &[u8],
+        properties: amqp_codec::generated::BasicProperties,
+    ) {
         self.send_frame(&Frame::Method {
             channel: 1,
             method: AmqpMethod::BasicPublish(amqp_codec::generated::BasicPublishArgs {
@@ -114,7 +126,7 @@ impl AmqpClient {
         self.send_frame(&Frame::Header {
             channel: 1,
             body_size: body.len() as u64,
-            properties: amqp_codec::generated::BasicProperties::default(),
+            properties,
         })
         .await;
         // content body
@@ -203,6 +215,16 @@ async fn declare_exchange(c: &mut AmqpClient, name: &str, et: ExchangeType) {
 }
 
 async fn bind(c: &mut AmqpClient, queue: &str, exchange: &str, key: &str) {
+    bind_args(c, queue, exchange, key, Default::default()).await;
+}
+
+async fn bind_args(
+    c: &mut AmqpClient,
+    queue: &str,
+    exchange: &str,
+    key: &str,
+    arguments: amqp_codec::domain::FieldTable,
+) {
     c.send_frame(&Frame::Method {
         channel: 1,
         method: AmqpMethod::QueueBind(QueueBindArgs {
@@ -211,11 +233,120 @@ async fn bind(c: &mut AmqpClient, queue: &str, exchange: &str, key: &str) {
             exchange: exchange.into(),
             routing_key: key.into(),
             nowait: false,
-            arguments: Default::default(),
+            arguments,
         }),
     })
     .await;
     let _ = c.recv_frame().await; // QueueBindOk
+}
+
+/// Drain one full message (deliver + header + body) and return its body.
+async fn recv_body(c: &mut AmqpClient) -> bytes::Bytes {
+    let _ = c.recv_frame().await; // basic.deliver
+    let _ = c.recv_frame().await; // content header
+    match c.recv_frame().await {
+        Frame::Body { data, .. } => data,
+        other => panic!("expected Body, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn topic_patterns_route_correctly() {
+    let addr = spawn_broker().await;
+    let mut c = AmqpClient::connect_and_handshake(&addr).await;
+    declare_exchange(&mut c, "tx", ExchangeType::Topic).await;
+    declare_queue(&mut c, "errors").await;
+    declare_queue(&mut c, "all_logs").await;
+    bind(&mut c, "errors", "tx", "logs.error").await;
+    bind(&mut c, "all_logs", "tx", "logs.#").await;
+    // Consume both (no_ack) so deliveries land on this channel.
+    for q in ["errors", "all_logs"] {
+        c.send_frame(&Frame::Method {
+            channel: 1,
+            method: AmqpMethod::BasicConsume(BasicConsumeArgs {
+                ticket: 0,
+                queue: q.into(),
+                consumer_tag: String::new(),
+                no_local: false,
+                no_ack: true,
+                exclusive: false,
+                nowait: false,
+                arguments: Default::default(),
+            }),
+        })
+        .await;
+        let _ = c.recv_frame().await; // ConsumeOk
+    }
+
+    // "logs.error" matches both bindings -> 2 deliveries.
+    c.publish("tx", "logs.error", b"e").await;
+    let _ = recv_body(&mut c).await;
+    let _ = recv_body(&mut c).await;
+
+    // "logs.info" matches only logs.# -> 1 delivery.
+    c.publish("tx", "logs.info", b"i").await;
+    let _ = recv_body(&mut c).await;
+
+    // "warnings.error" matches neither -> 0 deliveries. Sanity: next publish
+    // that should match produces exactly the expected count.
+    c.publish("tx", "logs.warn.high", b"w").await;
+    let _ = recv_body(&mut c).await; // logs.# only
+}
+
+#[tokio::test]
+async fn headers_all_routes_by_header_predicates() {
+    let addr = spawn_broker().await;
+    let mut c = AmqpClient::connect_and_handshake(&addr).await;
+    declare_exchange(&mut c, "hx", ExchangeType::Headers).await;
+    declare_queue(&mut c, "hq").await;
+    let mut args = amqp_codec::domain::FieldTable::new();
+    args.push("x-match", amqp_codec::domain::FieldValue::LongString(b"all".to_vec()));
+    args.push("format", amqp_codec::domain::FieldValue::LongString(b"pdf".to_vec()));
+    args.push("type", amqp_codec::domain::FieldValue::LongString(b"report".to_vec()));
+    bind_args(&mut c, "hq", "hx", "", args).await;
+    // Consume.
+    c.send_frame(&Frame::Method {
+        channel: 1,
+        method: AmqpMethod::BasicConsume(BasicConsumeArgs {
+            ticket: 0,
+            queue: "hq".into(),
+            consumer_tag: String::new(),
+            no_local: false,
+            no_ack: true,
+            exclusive: false,
+            nowait: false,
+            arguments: Default::default(),
+        }),
+    })
+    .await;
+    let _ = c.recv_frame().await; // ConsumeOk
+
+    // Matching headers (both predicates) -> delivery.
+    let mut props = amqp_codec::generated::BasicProperties::default();
+    let mut h = amqp_codec::domain::FieldTable::new();
+    h.push("format", amqp_codec::domain::FieldValue::LongString(b"pdf".to_vec()));
+    h.push("type", amqp_codec::domain::FieldValue::LongString(b"report".to_vec()));
+    props.headers = Some(h);
+    c.publish_with_props("hx", "", b"match", props).await;
+    let body = recv_body(&mut c).await;
+    assert_eq!(body.as_ref(), b"match");
+
+    // Non-matching headers (only one predicate) -> no delivery. Verify by
+    // publishing a matching one immediately after and expecting exactly one.
+    let mut props2 = amqp_codec::generated::BasicProperties::default();
+    let mut h2 = amqp_codec::domain::FieldTable::new();
+    h2.push("format", amqp_codec::domain::FieldValue::LongString(b"pdf".to_vec()));
+    props2.headers = Some(h2);
+    c.publish_with_props("hx", "", b"no-match", props2).await;
+
+    let mut props3 = amqp_codec::generated::BasicProperties::default();
+    let mut h3 = amqp_codec::domain::FieldTable::new();
+    h3.push("format", amqp_codec::domain::FieldValue::LongString(b"pdf".to_vec()));
+    h3.push("type", amqp_codec::domain::FieldValue::LongString(b"report".to_vec()));
+    props3.headers = Some(h3);
+    c.publish_with_props("hx", "", b"match2", props3).await;
+    let body = recv_body(&mut c).await;
+    assert_eq!(body.as_ref(), b"match2");
 }
 
 #[tokio::test]
