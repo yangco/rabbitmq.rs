@@ -133,15 +133,19 @@ RabbitNodeSup
 ### P4 — 持久化（方案 A）
 **目标**：durable 队列 + persistent 消息重启不丢。
 
-- [ ] P4.1 `BackingQueue` trait 定义
-- [ ] P4.2 `MessageStore`：分段 append-only 段文件写入 + 段索引
-- [ ] P4.3 队列索引（queue_index）：消息位置 + ack 状态
-- [ ] P4.4 durable 队列声明时创建存储、元数据落盘
-- [ ] P4.5 启动时恢复：扫描段文件 + 索引重建队列状态
-- [ ] P4.6 段文件垃圾回收（已全 ack 段回收）
-- [ ] P4.7 集成测试：发布 persistent → 重启 broker → 消息仍可消费
+- [x] P4.1 `BackingQueue` trait 定义（`rabbit-queue-classic`，对位 `rabbit_backing_queue` publish/ack 子集）
+- [x] P4.2 `MessageStore`（`SegmentStore`）：分段 append-only `seg_NNNNN.msg` + 段索引 `seg_NNNNN.idx`，逐条 fsync
+- [x] P4.3 队列索引：定长 17B 索引项 `[msg_id][offset][state]`，可原地改状态
+- [x] P4.4 durable 队列声明时创建存储 + 元数据 append-only `meta.wal` 落盘（durable 实体；绑定仅 durable exchange）
+- [x] P4.5 启动时恢复：重放 meta.wal + 每 durable 队列 `SegmentStore::open` 扫描段索引重建
+- [x] P4.6 段文件垃圾回收：整段全 ack 删除 `.msg`+`.idx`（部分回收/死键留后续）
+- [x] P4.7 集成测试：发布 persistent → 重启 broker → 消息恢复（+transient 不恢复、GC、exclusive/auto_delete 拆除、删队列持久、torn-WAL 容忍）
 
-**验收**：broker 重启后 durable 队列与 persistent 消息完整恢复。
+**验收**：broker 重启后 durable 队列与 persistent 消息完整恢复，transient 不恢复；pika 两进程 publish→restart→consume PASS；`cargo test --workspace` 84 测试全绿。
+
+**P4 已完成（2026-06-25）**。代码评审（opus 子代理）发现 4 个 Critical 已修：C1（删 durable 队列重启后不复活，DeleteQueue/Exchange 在恢复时生效）、C2（恢复用 in-memory apply_*/remove_*，不再重复追加 meta.wal）、C3（恢复按 .msg/.idx 最大段号续写，避免覆盖 torn 段）、C4（torn meta.wal 尾记录容忍，保留有效前缀）；另修 I1（env 变量拼写）、I5（read_record 边界检查防 panic）、M4（pika 包名）。另在排查中发现并修复一个 **P0 codec bug**：内容头属性标志位映射错误（property i 应映射 bit 15-i、continuation bit 0；原为 14-i/bit 15），导致 pika 的 delivery_mode 被误读为 headers → 内容帧丢弃。该 bug 此前因 encode/decode 自洽未暴露。
+
+**留作后续（评审 Important/Minor）**：I2 delete_queue 等 actor 终止再删目录、I3 同名 exclusive 队列拒绝、I4 auto_delete 拆离锁外做 WAL fsync、部分段回收/死键、msg_store 跨队列去重、WAL 压缩、queue.unbind 持久化、fsync 批量化、多 vhost。
 
 **对位参考**：`rabbit_backing_queue.erl`、`rabbit_classic_queue_store_v2.erl`、`rabbit_classic_queue_index_v2.erl`。
 
