@@ -7,6 +7,7 @@
 //! Running) and dispatches per-channel method frames.
 
 use std::collections::HashMap;
+use std::time::Duration;
 
 use amqp_codec::error::DecodeError;
 use amqp_codec::frame::Frame;
@@ -20,6 +21,7 @@ use tokio::net::tcp::OwnedReadHalf;
 use tracing::{debug, info, warn};
 
 use crate::channel::{Channel, ChannelArgs, ChannelMessage};
+use super::heartbeat::{start_sender, start_watchdog, HeartbeatWatchdog};
 
 use super::auth::{authenticate, AuthError};
 use super::writer::WriterMessage;
@@ -40,6 +42,8 @@ pub enum ReaderMessage {
     InboundFrame(Frame),
     /// The read half reached EOF or a fatal read error.
     ConnectionClosed,
+    /// No traffic within `2 × heartbeat` (peer presumed dead).
+    HeartbeatTimeout,
 }
 
 /// Inputs to start a connection reader: the read half + the writer's actor ref.
@@ -60,6 +64,10 @@ pub struct ReaderState {
     heartbeat: u16,
     /// Channel number -> channel actor.
     channels: HashMap<u16, ActorRef<ChannelMessage>>,
+    /// Heartbeat receive watchdog (reset on every inbound frame).
+    watchdog: Option<HeartbeatWatchdog>,
+    /// Task handles for the heartbeat sender + watchdog, aborted on close.
+    heartbeat_tasks: Vec<tokio::task::JoinHandle<()>>,
 }
 
 /// Connection reader actor. 对位: rabbit_reader process.
@@ -88,6 +96,8 @@ impl Actor for ConnectionReader {
             channel_max: 0,
             heartbeat: 0,
             channels: HashMap::new(),
+            watchdog: None,
+            heartbeat_tasks: Vec::new(),
         })
     }
 
@@ -102,12 +112,20 @@ impl Actor for ConnectionReader {
                 self.on_header(hdr, state).await?;
             }
             ReaderMessage::InboundFrame(frame) => {
-                self.on_frame(frame, state).await?;
+                // Any traffic resets the heartbeat receive watchdog.
+                if let Some(w) = &state.watchdog {
+                    w.reset();
+                }
+                self.on_frame(myself, frame, state).await?;
             }
-            ReaderMessage::ConnectionClosed => {
-                // Tear the connection down: stop channels, then writer, then self.
+            ReaderMessage::ConnectionClosed | ReaderMessage::HeartbeatTimeout => {
+                // Tear the connection down: stop channels, abort heartbeats,
+                // stop writer, then self.
                 for (_, ch) in state.channels.drain() {
                     let _ = ch.send_message(ChannelMessage::Close);
+                }
+                for h in state.heartbeat_tasks.drain(..) {
+                    h.abort();
                 }
                 let _ = state.writer.send_message(WriterMessage::Close);
                 myself.stop(None);
@@ -160,11 +178,12 @@ impl ConnectionReader {
 
     async fn on_frame(
         &self,
+        myself: ActorRef<ReaderMessage>,
         frame: Frame,
         state: &mut ReaderState,
     ) -> Result<(), ActorProcessingErr> {
         match frame {
-            Frame::Method { channel: 0, method } => self.on_channel0(method, state).await,
+            Frame::Method { channel: 0, method } => self.on_channel0(myself, method, state).await,
             Frame::Method { channel, method } => {
                 if state.conn_state == ConnectionState::Running {
                     self.on_channel_method(channel, method, state).await
@@ -179,7 +198,6 @@ impl ConnectionReader {
                 }
             }
             Frame::Heartbeat => {
-                // Heartbeat received; the receive watchdog (T5) resets on any frame.
                 debug!("heartbeat received");
                 Ok(())
             }
@@ -193,6 +211,7 @@ impl ConnectionReader {
 
     async fn on_channel0(
         &self,
+        myself: ActorRef<ReaderMessage>,
         method: AmqpMethod,
         state: &mut ReaderState,
     ) -> Result<(), ActorProcessingErr> {
@@ -270,7 +289,9 @@ impl ConnectionReader {
                 };
                 send(&state.writer, open_ok).await;
                 state.conn_state = ConnectionState::Running;
-                info!("connection Running");
+                // Start heartbeat sender + receive watchdog if negotiated.
+                start_heartbeat(myself, state);
+                info!(heartbeat = state.heartbeat, "connection Running");
                 Ok(())
             }
             (ConnectionState::Running, AmqpMethod::ConnectionClose(args)) => {
@@ -329,6 +350,24 @@ impl ConnectionReader {
 
 async fn send(writer: &ActorRef<WriterMessage>, frame: Frame) {
     let _ = writer.send_message(WriterMessage::WriteFrame(frame));
+}
+
+/// Start the heartbeat sender + receive watchdog for a Running connection.
+/// No-op when the negotiated heartbeat is zero. 对位: rabbit_reader.erl:1308
+/// rabbit_heartbeat:start/6.
+fn start_heartbeat(myself: ActorRef<ReaderMessage>, state: &mut ReaderState) {
+    if state.heartbeat == 0 || !state.heartbeat_tasks.is_empty() {
+        return;
+    }
+    let interval = Duration::from_secs(state.heartbeat as u64);
+    let writer = state.writer.clone();
+    let watchdog = HeartbeatWatchdog::new();
+    state.watchdog = Some(watchdog.clone());
+    state.heartbeat_tasks.push(start_sender(writer, interval));
+    // Peer is presumed dead after two missed heartbeats (2 × interval).
+    state
+        .heartbeat_tasks
+        .push(start_watchdog(myself, watchdog, interval * 2));
 }
 
 /// Send a Connection.Close with `reply_code`/`reply_text` then a Close.
