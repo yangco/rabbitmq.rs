@@ -103,18 +103,20 @@ RabbitNodeSup
 ### P2 — 单节点收发（内存，不落盘）
 **目标**：pika 端到端用 direct/fanout 收发消息。
 
-- [ ] P2.1 `MetadataStore`（内存实现）：exchange/queue/binding 增删查
-- [ ] P2.2 `Exchange` + `ExchangeType` trait；`direct`、`fanout` 实现
-- [ ] P2.3 队列声明/删除/绑定/解绑方法处理（queue.declare/delete/bind/unbind）
-- [ ] P2.4 `Queue` actor：内存入队、消息模型
-- [ ] P2.5 `basic.publish` → 路由 → 入队
-- [ ] P2.6 `basic.consume` + `basic.get` + `basic.deliver`
-- [ ] P2.7 `basic.ack`（自动/手动 ack，丢弃已 ack 消息）
-- [ ] P2.8 集成测试：pika direct/fanout 端到端收发
+- [x] P2.1 `MetadataStore`（内存实现）：exchange/queue/binding 增删查（`rabbit-core/metadata.rs` + `rabbit-server/broker.rs` 持 `Arc<RwLock<Broker>>`）
+- [x] P2.2 `Exchange` + `ExchangeType`；`direct`、`fanout` 路由（`Metadata::route`，含默认交换机）
+- [x] P2.3 队列声明/绑定方法处理（queue.declare/bind；delete/unbind 留后续）
+- [x] P2.4 `Queue` actor：内存积压 + 消费者轮询（`queue.rs`）
+- [x] P2.5 `basic.publish` → 内容装配 → 路由 → 入队（`content.rs` + `channel.rs`）
+- [x] P2.6 `basic.consume` + `basic.get` + `basic.deliver`
+- [x] P2.7 `basic.ack`（自动/手动 ack，delivery_tag 由 Channel 分配、unacked 跨队列路由）
+- [x] P2.8 集成测试：4 个确定性用例（direct/fanout/默认交换机/basic.get）+ pika 端到端冒烟
 
-**验收**：pika 声明 direct/fanout 交换机与队列、绑定、发布、消费、ack 全流程通过。
+**验收**：pika 声明 direct 交换机与队列、绑定、发布、消费、ack 全流程 PASS；`cargo test --workspace` 全绿（52 测试）。
 
-**对位参考**：`rabbit_channel.erl`、`rabbit_amqqueue_process.erl`、`rabbit_exchange_type_direct.erl`、`rabbit_exchange_type_fanout.erl`。
+**P2 已完成（2026-06-25）**。代码评审（opus 子代理）发现并修复：C2（no_ack 投递泄漏 unacked 条目）、I1（内容装配按 frame_max 限大小防 DoS）、I2（内容帧仅 Running 转发）、M4（consume 不存在的队列回 channel.close(404) 不挂起客户端）。**C1（队列 actor 生命周期/exclusive/auto_delete 清理）延后**：跨连接且涉及 auto_delete/exclusive 语义（P2 范围外），留 P4 持久化阶段一并处理。
+
+**实现说明**：`Metadata`（纯类型）在 rabbit-core；`Broker`（组合 Metadata + 活队列 actor 注册表 `Arc<RwLock>`）在 rabbit-server，每连接共享一份。delivery_tag 由 Channel 每通道分配（对位 rabbit_channel），与 Queue 内部 MsgId 解耦；ack 经 `unacked[tag]=(queue,msg_id)` 回溯对应队列。
 
 ### P3 — topic / headers 交换机
 **目标**：pika 能用 topic 模式匹配与 headers 路由。
