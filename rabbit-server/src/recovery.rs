@@ -4,8 +4,9 @@
 //! `meta.wal` (durable exchanges/queues/bindings) and each durable queue's
 //! `SegmentStore` (live messages), rebuilding the in-memory Broker before the
 //! listener accepts connections.
-
-use std::sync::Arc;
+//!
+//! Async because recovered `Queue` actors must spawn on the main tokio runtime
+//! (a temporary runtime would be torn down and kill them).
 
 use rabbit_core::metadata::{Exchange, QueueMeta};
 use ractor::Actor;
@@ -17,14 +18,14 @@ use crate::storage::{DataDir, MetaOp, MetaWal};
 
 /// Recover durable state into a fresh shared broker. Idempotent on an empty
 /// data dir (returns an in-memory-empty broker).
-pub fn recover(data_dir: DataDir) -> std::io::Result<SharedBroker> {
+pub async fn recover(data_dir: DataDir) -> std::io::Result<SharedBroker> {
     let broker = Broker::shared_with_data(data_dir.clone())?;
-    recover_into(&broker, &data_dir)?;
+    recover_into(&broker, &data_dir).await?;
     Ok(broker)
 }
 
 /// Apply the data dir's recorded durable state to an existing broker.
-pub fn recover_into(broker: &SharedBroker, data_dir: &DataDir) -> std::io::Result<()> {
+pub async fn recover_into(broker: &SharedBroker, data_dir: &DataDir) -> std::io::Result<()> {
     let wal = MetaWal::new(data_dir.meta_wal());
     let ops = match wal.replay() {
         Ok(ops) => ops,
@@ -41,11 +42,13 @@ pub fn recover_into(broker: &SharedBroker, data_dir: &DataDir) -> std::io::Resul
                 exchange_type,
                 durable,
             } => {
-                let _ = broker.write().unwrap().declare_exchange(Exchange {
+                if let Err(e) = broker.write().unwrap().declare_exchange(Exchange {
                     name,
                     exchange_type,
                     durable,
-                });
+                }) {
+                    warn!(error = ?e, "re-declare_exchange during recovery failed");
+                }
             }
             MetaOp::DeclareQueue {
                 name,
@@ -53,7 +56,9 @@ pub fn recover_into(broker: &SharedBroker, data_dir: &DataDir) -> std::io::Resul
                 exclusive,
                 auto_delete,
             } => {
-                if let Err(e) = recover_queue(broker, data_dir, &name, durable, exclusive, auto_delete) {
+                if let Err(e) =
+                    recover_queue(broker, data_dir, &name, durable, exclusive, auto_delete).await
+                {
                     warn!(error = ?e, queue = %name, "queue recovery failed");
                 }
             }
@@ -63,10 +68,13 @@ pub fn recover_into(broker: &SharedBroker, data_dir: &DataDir) -> std::io::Resul
                 routing_key,
                 arguments,
             } => {
-                let _ = broker
+                if let Err(e) = broker
                     .write()
                     .unwrap()
-                    .bind(&queue, &exchange, &routing_key, arguments);
+                    .bind(&queue, &exchange, &routing_key, arguments)
+                {
+                    warn!(error = ?e, "re-bind during recovery failed");
+                }
             }
             MetaOp::DeleteExchange { .. } | MetaOp::DeleteQueue { .. } => {
                 // Deletions are recorded but P4 leaves directory/WAL cleanup
@@ -81,8 +89,8 @@ pub fn recover_into(broker: &SharedBroker, data_dir: &DataDir) -> std::io::Resul
 }
 
 /// Recover one durable queue: open its SegmentStore, re-enqueue live messages
-/// into a fresh Queue actor, register it.
-fn recover_queue(
+/// into a fresh Queue actor (on the main runtime), register it.
+async fn recover_queue(
     broker: &SharedBroker,
     data_dir: &DataDir,
     name: &str,
@@ -96,39 +104,35 @@ fn recover_queue(
         Vec<rabbit_queue_classic::RecoveredMessage>,
     ) = if durable {
         let (store, recovered) = rabbit_queue_classic::SegmentStore::open(dir)?;
-        (Some(Box::new(store) as Box<dyn rabbit_queue_classic::BackingQueue>), recovered)
+        (Some(Box::new(store)), recovered)
     } else {
         (None, Vec::new())
     };
     let n = recovered.len();
-
-    // The Queue actor spawn is async; recovery runs synchronously at startup,
-    // so block on a one-shot runtime. (Acceptable for MVP; async recovery is a
-    // later-phase concern noted in the plan.)
-    let broker_clone = Arc::clone(broker);
-    let meta = QueueMeta {
-        name: name.to_string(),
-        durable,
-        exclusive,
-        auto_delete,
-    };
-    let queue_name = name.to_string();
-    let handle = std::thread::spawn(move || {
-        let rt = tokio::runtime::Runtime::new().ok()?;
-        rt.block_on(async move {
-            let (queue_ref, _h) =
-                Actor::spawn(None, Queue, QueueArgs { backing, recovered }).await.ok()?;
-            if let Err(e) = broker_clone
-                .write()
-                .unwrap()
-                .declare_queue(meta, queue_ref)
-            {
-                warn!(error = ?e, "re-declare_queue during recovery failed");
-            }
-            Some(())
-        })
-    });
-    let _ = handle.join();
-    info!(queue = %queue_name, recovered_messages = n, "queue recovered");
+    let (queue_ref, _handle) = Actor::spawn(
+        None,
+        Queue,
+        QueueArgs {
+            backing,
+            recovered,
+            name: name.to_string(),
+            broker: broker.clone(),
+            auto_delete,
+        },
+    )
+    .await
+    .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, format!("spawn queue: {e}")))?;
+    if let Err(e) = broker.write().unwrap().declare_queue(
+        QueueMeta {
+            name: name.to_string(),
+            durable,
+            exclusive,
+            auto_delete,
+        },
+        queue_ref,
+    ) {
+        warn!(error = ?e, "re-declare_queue during recovery failed");
+    }
+    info!(queue = %name, recovered_messages = n, "queue recovered");
     Ok(())
 }

@@ -55,10 +55,10 @@ impl BasicProperties {
             let chunk = (present.len() - i).min(15);
             let mut word: u16 = 0;
             for j in 0..chunk {
-                if present[i + j] { word |= 1 << (14 - j); }
+                if present[i + j] { word |= 1 << (15 - j); }
             }
             i += chunk;
-            if i < present.len() { word |= 1 << 15; }
+            if i < present.len() { word |= 1 << 0; }
             w.put_u16(word);
         }
         if let Some(v) = &self.content_type { write_shortstr(w, v); }
@@ -84,10 +84,10 @@ impl BasicProperties {
             let word = read_short(r)?;
             for j in 0..15 {
                 if idx >= Self::PROP_COUNT { break; }
-                present[idx] = (word & (1 << (14 - j))) != 0;
+                present[idx] = (word & (1 << (15 - j))) != 0;
                 idx += 1;
             }
-            if (word & (1 << 15)) == 0 { break; }
+            if (word & (1 << 0)) == 0 { break; }
         }
         let mut s = Self::default();
         if present[0] { s.content_type = Some(read_shortstr(r)?); }

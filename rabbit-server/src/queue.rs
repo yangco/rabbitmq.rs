@@ -85,6 +85,12 @@ pub struct QueueState {
     pub myself: ActorRef<QueueMessage>,
     /// Durable backing store; None for non-durable/transient queues.
     pub backing: Option<Box<dyn rabbit_queue_classic::BackingQueue>>,
+    /// For auto_delete self-removal:
+    name: String,
+    broker: crate::broker::SharedBroker,
+    auto_delete: bool,
+    /// Has the queue ever had a consumer (auto_delete only removes after one).
+    had_consumer: bool,
 }
 
 /// Startup arguments for a queue actor.
@@ -93,6 +99,10 @@ pub struct QueueArgs {
     pub backing: Option<Box<dyn rabbit_queue_classic::BackingQueue>>,
     /// Messages recovered from disk on startup (re-enqueued before serving).
     pub recovered: Vec<rabbit_queue_classic::RecoveredMessage>,
+    /// Queue name + broker (for auto_delete self-removal).
+    pub name: String,
+    pub broker: crate::broker::SharedBroker,
+    pub auto_delete: bool,
 }
 
 /// Queue actor. 对位: rabbit_amqqueue_process.
@@ -172,12 +182,16 @@ impl Actor for Queue {
             next_msg_id: max_id,
             myself,
             backing: args.backing,
+            name: args.name,
+            broker: args.broker,
+            auto_delete: args.auto_delete,
+            had_consumer: false,
         })
     }
 
     async fn handle(
         &self,
-        _myself: ActorRef<Self::Msg>,
+        myself: ActorRef<Self::Msg>,
         msg: Self::Msg,
         state: &mut Self::State,
     ) -> Result<(), ActorProcessingErr> {
@@ -211,6 +225,7 @@ impl Actor for Queue {
             }
             QueueMessage::AddConsumer(consumer) => {
                 debug!(consumer_tag = %consumer.consumer_tag, "consumer added");
+                state.had_consumer = true;
                 state.consumers.push(consumer);
                 Self::pump(state);
             }
@@ -218,6 +233,18 @@ impl Actor for Queue {
                 state.consumers.retain(|c| c.consumer_tag != tag);
                 if state.next_consumer > state.consumers.len() {
                     state.next_consumer = 0;
+                }
+                // auto_delete: remove the queue once its last consumer leaves
+                // (only after it has had at least one consumer). 对位:
+                // rabbit_amqqueue auto_delete semantics.
+                if state.auto_delete && state.had_consumer && state.consumers.is_empty() {
+                    let name = state.name.clone();
+                    let broker = state.broker.clone();
+                    let myself2 = myself.clone();
+                    if let Ok(mut b) = broker.write() {
+                        let _ = b.delete_queue(&name);
+                    }
+                    myself2.stop(None);
                 }
             }
             QueueMessage::Get { reply, no_ack } => {

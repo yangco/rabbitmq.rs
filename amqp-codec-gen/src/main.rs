@@ -289,10 +289,10 @@ fn properties_struct(o: &mut String, class: &Class, domains: &HashMap<String, St
     o.push_str("            let chunk = (present.len() - i).min(15);\n");
     o.push_str("            let mut word: u16 = 0;\n");
     o.push_str("            for j in 0..chunk {\n");
-    o.push_str("                if present[i + j] { word |= 1 << (14 - j); }\n");
+    o.push_str("                if present[i + j] { word |= 1 << (15 - j); }\n");
     o.push_str("            }\n");
     o.push_str("            i += chunk;\n");
-    o.push_str("            if i < present.len() { word |= 1 << 15; }\n");
+    o.push_str("            if i < present.len() { word |= 1 << 0; }\n");
     o.push_str("            w.put_u16(word);\n");
     o.push_str("        }\n");
     for p in &class.properties {
@@ -314,10 +314,10 @@ fn properties_struct(o: &mut String, class: &Class, domains: &HashMap<String, St
     o.push_str("            let word = read_short(r)?;\n");
     o.push_str("            for j in 0..15 {\n");
     o.push_str("                if idx >= Self::PROP_COUNT { break; }\n");
-    o.push_str("                present[idx] = (word & (1 << (14 - j))) != 0;\n");
+    o.push_str("                present[idx] = (word & (1 << (15 - j))) != 0;\n");
     o.push_str("                idx += 1;\n");
     o.push_str("            }\n");
-    o.push_str("            if (word & (1 << 15)) == 0 { break; }\n");
+    o.push_str("            if (word & (1 << 0)) == 0 { break; }\n");
     o.push_str("        }\n");
     o.push_str("        let mut s = Self::default();\n");
     for (i, p) in class.properties.iter().enumerate() {

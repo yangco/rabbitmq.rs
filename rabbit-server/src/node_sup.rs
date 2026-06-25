@@ -47,7 +47,7 @@ impl Actor for NodeSup {
         let bind = args.bind;
         let data_dir = args.data_dir;
         // Recover durable state before accepting connections.
-        let broker = crate::recovery::recover(data_dir).map_err(|e| {
+        let broker = crate::recovery::recover(data_dir).await.map_err(|e| {
             error!(error = ?e, "recovery failed");
             ActorProcessingErr::from(e)
         })?;

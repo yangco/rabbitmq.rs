@@ -77,6 +77,8 @@ pub struct ChannelState {
     unacked: HashMap<u64, (ActorRef<QueueMessage>, MsgId)>,
     /// consumer_tag -> queue actor (for cancel + bookkeeping).
     consumers: HashMap<String, ActorRef<QueueMessage>>,
+    /// Queues this channel declared as exclusive (torn down on channel close).
+    exclusive_queues: Vec<String>,
 }
 
 /// Channel actor. 对位: rabbit_channel process.
@@ -129,11 +131,39 @@ impl Channel {
             }
             AmqpMethod::QueueDeclare(QueueDeclareArgs {
                 queue,
+                passive,
                 durable,
                 exclusive,
                 auto_delete,
                 ..
             }) => {
+                // passive: assert existence, no creation.
+                if passive {
+                    let exists = state.broker.read().unwrap().queue_actor(&queue).is_some();
+                    if !exists {
+                        write_method(
+                            state,
+                            AmqpMethod::ChannelClose(
+                                amqp_codec::generated::ChannelCloseArgs {
+                                    reply_code: 404,
+                                    reply_text: format!("NOT_FOUND - no queue '{queue}'"),
+                                    class_id: 50,
+                                    method_id: 10,
+                                },
+                            ),
+                        );
+                    } else {
+                        write_method(
+                            state,
+                            AmqpMethod::QueueDeclareOk(QueueDeclareOkArgs {
+                                queue,
+                                message_count: 0,
+                                consumer_count: 0,
+                            }),
+                        );
+                    }
+                    return;
+                }
                 let name = if queue.is_empty() {
                     gen_queue_name()
                 } else {
@@ -161,16 +191,25 @@ impl Channel {
                 } else {
                     None
                 };
-                let (queue_ref, _handle) =
-                    match Actor::spawn(None, Queue, QueueArgs { backing, recovered: Vec::new() })
-                        .await
-                    {
-                        Ok(v) => v,
-                        Err(e) => {
-                            warn!(error = ?e, "failed to spawn queue actor");
-                            return;
-                        }
-                    };
+                let (queue_ref, _handle) = match Actor::spawn(
+                    None,
+                    Queue,
+                    QueueArgs {
+                        backing,
+                        recovered: Vec::new(),
+                        name: name.clone(),
+                        broker: state.broker.clone(),
+                        auto_delete,
+                    },
+                )
+                .await
+                {
+                    Ok(v) => v,
+                    Err(e) => {
+                        warn!(error = ?e, "failed to spawn queue actor");
+                        return;
+                    }
+                };
                 if let Err(e) = state.broker.write().unwrap().declare_queue(
                     QueueMeta {
                         name: name.clone(),
@@ -181,6 +220,9 @@ impl Channel {
                     queue_ref,
                 ) {
                     warn!(error = ?e, "declare_queue persist failed");
+                }
+                if exclusive {
+                    state.exclusive_queues.push(name.clone());
                 }
                 write_method(
                     state,
@@ -312,6 +354,7 @@ impl Actor for Channel {
             next_delivery_tag: 0,
             unacked: HashMap::new(),
             consumers: HashMap::new(),
+            exclusive_queues: Vec::new(),
         })
     }
 
@@ -375,6 +418,15 @@ impl Actor for Channel {
                 }
             }
             ChannelMessage::Close => {
+                // Tear down exclusive queues owned by this channel (对位
+                // rabbit_amqqueue: exclusive queues die with their connection).
+                let exclusives = std::mem::take(&mut state.exclusive_queues);
+                if !exclusives.is_empty() {
+                    let mut b = state.broker.write().unwrap();
+                    for q in exclusives {
+                        let _ = b.delete_queue(&q);
+                    }
+                }
                 myself.stop(None);
             }
         }

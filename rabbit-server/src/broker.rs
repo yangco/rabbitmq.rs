@@ -146,6 +146,33 @@ impl Broker {
         self.queue_actors.get(name).cloned()
     }
 
+    /// Teardown a queue: stop its actor, drop it from the registries, and (for
+    /// non-durable queues) remove its data directory. A `DeleteQueue` op is
+    /// appended to the WAL so the queue is not recovered on restart. 对位:
+    /// rabbit_amqqueue delete + rabbit_db_queue removal.
+    pub fn delete_queue(&mut self, name: &str) -> std::io::Result<()> {
+        if let Some(actor) = self.queue_actors.remove(name) {
+            actor.stop(None);
+        }
+        let was_durable = self.meta.lookup_queue(name).map(|m| m.durable).unwrap_or(false);
+        self.meta.queues.remove(name);
+        // Drop bindings that reference this queue.
+        for bindings in self.meta.bindings.values_mut() {
+            bindings.retain(|b| b.queue != name);
+        }
+        if let Some(wal) = &self.meta_wal {
+            wal.append(&crate::storage::MetaOp::DeleteQueue {
+                name: name.to_string(),
+            })?;
+        }
+        if !was_durable {
+            if let Some(d) = &self.data_dir {
+                let _ = std::fs::remove_dir_all(d.queue_dir(name));
+            }
+        }
+        Ok(())
+    }
+
     /// Resolve target queue actors for a publish to `exchange`/`routing_key`,
     /// preserving `Metadata::route` order and skipping any name without a live
     /// actor.
