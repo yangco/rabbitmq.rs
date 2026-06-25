@@ -14,5 +14,6 @@ rabbit-queue-classic = { path = "../rabbit-queue-classic" }
 ractor.workspace = true
 tokio.workspace = true
 tracing.workspace = true
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 thiserror.workspace = true
 bytes.workspace = true

@@ -30,6 +30,7 @@ tokio = { version = "1", features = [
     "sync",
     "time",
     "tracing",
+    "signal",
 ] }
 bytes = "1"
 tracing = "0.1"

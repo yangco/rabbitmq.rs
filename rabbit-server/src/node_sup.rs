@@ -1,0 +1,122 @@
+//! Top-level broker supervisor actor.
+//!
+//! 对位: deps/rabbit 的顶层监督树 (rabbit_sup) + rabbit_networking 的监听器.
+//! Owns the TCP listener and spawns one ConnectionWriter + ConnectionReader
+//! pair per accepted connection. P1 does not implement restart strategies —
+//! a failed connection is logged and dropped. (ractor's `Actor::spawn` does
+//! not auto-link children to a supervisor, so full supervision wiring lands
+//! with a later refactor that introduces explicit linking.)
+
+use std::time::Duration;
+
+use ractor::{Actor, ActorProcessingErr, ActorRef};
+use tokio::net::TcpListener;
+use tracing::{error, info};
+
+use crate::connection::reader::{ConnectionReader, ReaderArgs};
+use crate::connection::writer::ConnectionWriter;
+
+/// Default bind address.
+pub const DEFAULT_BIND: &str = "0.0.0.0:5672";
+
+/// Message to the node supervisor.
+pub enum NodeSupMessage {
+    /// Shut the broker down.
+    Shutdown,
+}
+
+/// Startup argument: the address to bind.
+pub struct NodeSupArgs {
+    pub bind: String,
+}
+
+/// Top-level supervisor actor.
+pub struct NodeSup;
+
+impl Actor for NodeSup {
+    type Msg = NodeSupMessage;
+    type State = ();
+    type Arguments = NodeSupArgs;
+
+    async fn pre_start(
+        &self,
+        _myself: ActorRef<Self::Msg>,
+        args: NodeSupArgs,
+    ) -> Result<Self::State, ActorProcessingErr> {
+        let bind = args.bind;
+        tokio::spawn(async move {
+            run_accept_loop(bind).await;
+        });
+        Ok(())
+    }
+
+    async fn handle(
+        &self,
+        myself: ActorRef<Self::Msg>,
+        msg: Self::Msg,
+        _state: &mut Self::State,
+    ) -> Result<(), ActorProcessingErr> {
+        match msg {
+            NodeSupMessage::Shutdown => {
+                info!("node supervisor shutdown requested");
+                myself.stop(None);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Bind `bind` and accept connections forever, spawning reader+writer per conn.
+/// 对位: ranch acceptor loop + rabbit_connection_sup per connection.
+async fn run_accept_loop(bind: String) {
+    let listener = match TcpListener::bind(&bind).await {
+        Ok(l) => {
+            info!(%bind, "rabbitmq.rs listening");
+            l
+        }
+        Err(e) => {
+            error!(%bind, error = ?e, "failed to bind listener");
+            return;
+        }
+    };
+    let mut conn_id: u64 = 0;
+    loop {
+        match listener.accept().await {
+            Ok((sock, peer)) => {
+                conn_id += 1;
+                info!(conn_id, %peer, "connection accepted");
+                let (read_half, write_half) = sock.into_split();
+                tokio::spawn(async move {
+                    if let Err(e) = spawn_connection(read_half, write_half).await {
+                        error!(error = ?e, "connection setup failed");
+                    }
+                });
+            }
+            Err(e) => {
+                error!(error = ?e, "accept failed");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
+    }
+}
+
+/// Spawn the writer + reader for one connection and await their termination.
+async fn spawn_connection(
+    read_half: tokio::net::tcp::OwnedReadHalf,
+    write_half: tokio::net::tcp::OwnedWriteHalf,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let (writer_ref, writer_handle) = Actor::spawn(None, ConnectionWriter, write_half).await?;
+    let (_reader_ref, reader_handle) = Actor::spawn(
+        None,
+        ConnectionReader,
+        ReaderArgs {
+            read_half,
+            writer: writer_ref,
+        },
+    )
+    .await?;
+
+    // Keep the connection alive until both actors terminate (on close/error).
+    let _ = tokio::join!(writer_handle, reader_handle);
+    Ok(())
+}

@@ -6,5 +6,6 @@
 
 pub mod channel;
 pub mod connection;
+pub mod node_sup;
 
 pub use connection::writer::{ConnectionWriter, WriterMessage};
