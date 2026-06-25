@@ -1,0 +1,42 @@
+[workspace]
+resolver = "2"
+members = [
+    "rabbitmq-common",
+    "amqp-codec",
+    "amqp-codec-gen",
+    "rabbit-core",
+    "rabbit-queue-classic",
+    "rabbit-server",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.80"
+license = "MPL-2.0"
+# Port of RabbitMQ (Erlang) to Rust. AMQP 0-9-1 single-node broker MVP.
+# Source of record for the port: deps/rabbit, deps/rabbit_common, deps/rabbitmq_codegen
+# in the rabbitmq-server/ directory (read-only Erlang reference).
+
+[workspace.dependencies]
+# Single source of truth for versions; crates opt in via `dep.workspace = true`.
+# ractor pulls tokio 1.x + tracing 0.1 itself; versions below are aligned with that.
+ractor = { version = "0.15", default-features = true }
+tokio = { version = "1", features = [
+    "rt-multi-thread",
+    "macros",
+    "net",
+    "io-util",
+    "sync",
+    "time",
+    "tracing",
+] }
+bytes = "1"
+tracing = "0.1"
+thiserror = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.release]
+# AMQP framing benefits from overflow checks; debug perf still matters for a broker.
+overflow-checks = true

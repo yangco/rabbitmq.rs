@@ -1,0 +1,15 @@
+# Rust build artifacts
+/target
+**/*.rs.bk
+
+# IDE
+.idea/
+.vscode/
+*.swp
+
+# Reference Erlang source — read-only, not part of this repo.
+/rabbitmq-server/
+
+# SDD scratch
+/.superpowers/
+

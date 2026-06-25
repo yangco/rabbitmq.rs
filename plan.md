@@ -1,0 +1,168 @@
+# rabbitmq.rs 移植计划
+
+将 RabbitMQ（Erlang）核心代理移植为 Rust，目标为 **AMQP 0-9-1 单节点核心代理 MVP**，做到与现有客户端（pika/Java 等）线协议级兼容。
+
+- 源码：`rabbitmq-server/deps/`（Erlang，核心 `deps/rabbit` 约 225 模块 / 10.2 万行）
+- 设计 spec：`docs/superpowers/specs/2026-06-24-rabbitmq-rs-mvp-design.md`
+- 持久化方案：A（忠实分段存储）
+- 并发模型：actor 框架对位移植（`ractor`）
+- 移植策略：架构忠实、实现 idiomatic；每模块标注对应 Erlang 源
+
+## 决策摘要
+
+| 维度 | 决策 |
+|---|---|
+| 目标 | 核心代理 MVP |
+| 协议兼容 | 线协议级兼容（真实客户端可直连） |
+| 并发模型 | actor 框架（ractor）对位 Erlang 进程 |
+| MVP 边界 | 握手 + 4 种交换机 + durable 队列 + publish/consume/get/ack + 持久化 + confirms + qos |
+| 持久化 | 方案 A：分段 append-only 消息存储 + 队列索引 |
+| 元数据 | 本地实现（内存+快照），不接 Raft/Khepri |
+
+## Workspace 布局
+
+```
+rabbitmq.rs/
+├── Cargo.toml              # workspace
+├── rabbitmq-common/        # 共享类型/错误/常量      ← rabbit_common
+├── amqp-codec/             # codegen 生成的帧编解码   ← rabbitmq_codegen 产物
+├── rabbit-core/            # 交换机/路由/消息模型/通道 ← rabbit
+├── rabbit-queue-classic/   # 经典队列持久化           ← rabbit_classic_queue*
+└── rabbit-server/          # 启动/监督树/TCP 监听     ← rabbit app
+```
+
+## Actor 监督树
+
+```
+RabbitNodeSup
+├─ ListenerSup（TCP acceptor，对位 ranch）
+├─ ConnectionSup
+│   └─ ConnectionSup（每连接）
+│       ├─ ConnectionReader   ← rabbit_amqp_reader
+│       ├─ ConnectionWriter   ← rabbit_amqp_writer
+│       └─ ChannelSup → Channel(s)  ← rabbit_channel
+└─ QueueSup → Queue(s)  ← rabbit_amqqueue_process
+```
+
+## 组件映射
+
+| Erlang | Rust | crate |
+|---|---|---|
+| `rabbit_amqp_reader` | `ConnectionReader` actor | rabbit-server |
+| `rabbit_amqp_writer` | `ConnectionWriter` actor | rabbit-server |
+| `rabbit_channel` | `Channel` actor | rabbit-core |
+| `rabbit_amqqueue_process` | `Queue` actor | rabbit-core |
+| `rabbit_exchange` + `rabbit_exchange_type_*` | `Exchange` + `ExchangeType` trait | rabbit-core |
+| `rabbit_backing_queue` | `BackingQueue` trait | rabbit-queue-classic |
+| `rabbit_classic_queue_store_v2` | `MessageStore` | rabbit-queue-classic |
+| `rabbit_db_exchange/queue` | `MetadataStore` | rabbit-core |
+| 帧编解码 | `amqp-codec`（codegen 生成） | amqp-codec |
+
+---
+
+## 阶段任务
+
+### P0 — 脚手架与协议编解码
+**目标**：workspace 跑通、AMQP 0-9-1 帧可全量编解码。
+
+- [x] P0.1 初始化 Cargo workspace + 5 个 crate 骨架（lib.rs / Cargo.toml）
+- [x] P0.2 引入 `ractor`、`tokio`、`bytes`、`tracing` 等依赖，锁定版本
+- [x] P0.3 写 Rust codegen：读 `rabbitmq-server/deps/rabbitmq_codegen/amqp-rabbitmq-0.9.1.json`，生成方法枚举、帧结构、字段编解码（含 RabbitMQ 扩展：basic.nack、confirm）
+- [x] P0.4 `amqp-codec`：实现 AMQP frame（方法帧/内容帧/心跳帧）的 encode/decode
+- [x] P0.5 `amqp-codec`：方法域类型编解码（short-string/long-string/table/等）
+- [x] P0.6 `rabbitmq-common`：核心类型 `ExchangeType` 枚举、`Message`、`Delivery`、错误类型
+- [x] P0.7 单元测试：对每个 AMQP 方法做编解码 round-trip；覆盖边界值与 table
+
+**P0 已完成（2026-06-25）**：codegen 覆盖全部 66 个方法；18 个测试全绿（含全方法 round-trip、内容属性、字段表、帧、边界值、错误路径）。`cargo build --workspace` + `cargo test -p amqp-codec` 全绿。
+
+**分层调整说明**（相对原 P0.6 文字）：`Message`/`ContentMessage` 因需引用 `BasicProperties` 而放在 `amqp-codec`；`Delivery` 放在 `rabbit-core`；`AmqpError` 放在 `rabbitmq-common`。codegen 独立为 `amqp-codec-gen` crate，产物 `amqp-codec/src/generated.rs` 已 check-in，重新生成命令 `cargo run -p amqp-codec-gen`。
+
+**验收**：codegen 覆盖规范中全部方法；编解码 round-trip 通过；`cargo test -p amqp-codec` 全绿。
+
+**对位参考**：`rabbitmq_codegen/amqp_codegen.py`、`rabbit_framing.erl`（生成产物）。
+
+### P1 — 连接握手与通道
+**目标**：真实 pika 能完成握手并打开 channel。
+
+- [ ] P1.1 `rabbit-server`：`ractor` 顶层监督树（RabbitNodeSup → ListenerSup/ConnectionSup/QueueSup）
+- [ ] P1.2 TCP 监听器（tokio listener）→ 为每个连接启动 ConnectionSup
+- [ ] P1.3 `ConnectionReader`：连接握手状态机（protocol header → Connection.Start/Tune/Open）
+- [ ] P1.4 `ConnectionWriter`：帧序列化与写出队列
+- [ ] P1.5 channel 生命周期：Channel.Open/OpenOk、关闭
+- [ ] P1.6 心跳处理
+- [ ] P1.7 集成测试：pika 连接 → 开 channel → 关闭
+
+**验收**：pika 成功连接并打开 channel 无报错。
+
+**对位参考**：`rabbit_amqp_reader.erl`、`rabbit_amqp_writer.erl`、`rabbit_connection_sup.erl`。
+
+### P2 — 单节点收发（内存，不落盘）
+**目标**：pika 端到端用 direct/fanout 收发消息。
+
+- [ ] P2.1 `MetadataStore`（内存实现）：exchange/queue/binding 增删查
+- [ ] P2.2 `Exchange` + `ExchangeType` trait；`direct`、`fanout` 实现
+- [ ] P2.3 队列声明/删除/绑定/解绑方法处理（queue.declare/delete/bind/unbind）
+- [ ] P2.4 `Queue` actor：内存入队、消息模型
+- [ ] P2.5 `basic.publish` → 路由 → 入队
+- [ ] P2.6 `basic.consume` + `basic.get` + `basic.deliver`
+- [ ] P2.7 `basic.ack`（自动/手动 ack，丢弃已 ack 消息）
+- [ ] P2.8 集成测试：pika direct/fanout 端到端收发
+
+**验收**：pika 声明 direct/fanout 交换机与队列、绑定、发布、消费、ack 全流程通过。
+
+**对位参考**：`rabbit_channel.erl`、`rabbit_amqqueue_process.erl`、`rabbit_exchange_type_direct.erl`、`rabbit_exchange_type_fanout.erl`。
+
+### P3 — topic / headers 交换机
+**目标**：pika 能用 topic 模式匹配与 headers 路由。
+
+- [ ] P3.1 `topic` 交换机：AMQP topic 模式匹配（`*` / `#`）
+- [ ] P3.2 `headers` 交换机：x-match=all/any + 头部匹配
+- [ ] P3.3 路由匹配单元测试（含复杂模式）
+- [ ] P3.4 集成测试：pika topic/headers 路由用例
+
+**验收**：pika topic/headers 路由用例通过。
+
+**对位参考**：`rabbit_exchange_type_topic.erl`、`rabbit_exchange_type_headers.erl`、`rabbit_topic_envelope`。
+
+### P4 — 持久化（方案 A）
+**目标**：durable 队列 + persistent 消息重启不丢。
+
+- [ ] P4.1 `BackingQueue` trait 定义
+- [ ] P4.2 `MessageStore`：分段 append-only 段文件写入 + 段索引
+- [ ] P4.3 队列索引（queue_index）：消息位置 + ack 状态
+- [ ] P4.4 durable 队列声明时创建存储、元数据落盘
+- [ ] P4.5 启动时恢复：扫描段文件 + 索引重建队列状态
+- [ ] P4.6 段文件垃圾回收（已全 ack 段回收）
+- [ ] P4.7 集成测试：发布 persistent → 重启 broker → 消息仍可消费
+
+**验收**：broker 重启后 durable 队列与 persistent 消息完整恢复。
+
+**对位参考**：`rabbit_backing_queue.erl`、`rabbit_classic_queue_store_v2.erl`、`rabbit_classic_queue_index_v2.erl`。
+
+### P5 — publisher confirms 与 basic.qos
+**目标**：完整 MVP 能力，满足验收标准。
+
+- [ ] P5.1 `confirm.select` + publisher confirm 机制（消息落盘后回 confirm）
+- [ ] P5.2 `basic.qos` prefetch 限流（per-channel / per-consumer）
+- [ ] P5.3 集成测试：pika confirm + prefetch 用例
+- [ ] P5.4 MVP 端到端验收（见下）
+
+**验收**：pika 全流程——连接 → 声明 4 种交换机 + durable 队列 → 绑定 → 发布 persistent → ack+prefetch 消费 → 收到 confirm → 重启后消息可消费。
+
+**对位参考**：`rabbit_channel.erl`（confirm/select、qos 处理）、`rabbit_confirms.erl`。
+
+---
+
+## MVP 验收标准
+
+真实 pika 客户端能完成：连接 AMQP 0-9-1 → 声明 direct/fanout/topic/headers 交换机与 durable 队列 → 绑定 → 发布 persistent 消息 → 以 ack + prefetch 消费 → 收到 publisher confirm → **broker 重启后持久消息仍可消费**。
+
+## 测试策略
+
+- **单元测试**：每 crate，重点 codec、路由匹配、消息存储。
+- **集成测试**：起 Rust broker，真实 pika 端到端（declare/publish/consume/ack/confirm/restart-recover）。
+- **回归基准**：保留 AMQP 0-9-1 典型交互帧序列作兼容性回归集。
+
+## 后续子项目（不在 MVP 内）
+
+集群（Ra/Khepri Raft 元数据）、AMQP 1.0、MQTT、STOMP、Stream、Management HTTP API、各插件、CLI、peer discovery。每项独立 spec→plan→实现。

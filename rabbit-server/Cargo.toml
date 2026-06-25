@@ -1,0 +1,16 @@
+[package]
+name = "rabbit-server"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "RabbitMQ broker entrypoint: supervision tree, TCP listener"
+
+[dependencies]
+rabbitmq-common = { path = "../rabbitmq-common" }
+amqp-codec = { path = "../amqp-codec" }
+rabbit-core = { path = "../rabbit-core" }
+rabbit-queue-classic = { path = "../rabbit-queue-classic" }
+ractor.workspace = true
+tokio.workspace = true
+tracing.workspace = true
