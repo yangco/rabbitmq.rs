@@ -14,3 +14,4 @@ rabbit-queue-classic = { path = "../rabbit-queue-classic" }
 ractor.workspace = true
 tokio.workspace = true
 tracing.workspace = true
+thiserror.workspace = true
