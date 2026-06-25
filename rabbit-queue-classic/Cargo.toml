@@ -7,7 +7,8 @@ license.workspace = true
 description = "Classic queue persistence: segmented message store + queue index"
 
 [dependencies]
-rabbitmq-common = { path = "../rabbitmq-common" }
-rabbit-core = { path = "../rabbit-core" }
-tokio.workspace = true
-tracing.workspace = true
+amqp-codec = { path = "../amqp-codec" }
+bytes.workspace = true
+
+[dev-dependencies]
+tempfile = "3"
