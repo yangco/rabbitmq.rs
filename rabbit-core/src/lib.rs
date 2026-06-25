@@ -5,6 +5,8 @@
 
 #![allow(dead_code)]
 
+pub mod metadata;
+
 pub use rabbitmq_common::ExchangeType;
 
 /// An AMQP message delivered to a consumer.
