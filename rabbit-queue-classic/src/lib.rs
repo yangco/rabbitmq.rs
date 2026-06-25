@@ -188,6 +188,118 @@ impl SegmentStore {
         }
         Ok(())
     }
+
+    /// Open an existing store and recover the live (non-acked) messages.
+    ///
+    /// 对位: rabbit_classic_queue recovery / init from backing_queue recovery
+    /// terms. Replays every segment's index; entries with state != 2 (available
+    /// or delivered) are re-enqueued in (segment, slot) order. State=1
+    /// (delivered/unacked at crash) is treated as available (re-delivered).
+    /// Returns the live store ready for further appends.
+    pub fn open(dir: PathBuf) -> std::io::Result<(SegmentStore, Vec<RecoveredMessage>)> {
+        std::fs::create_dir_all(&dir)?;
+        let mut segments: Vec<u32> = Vec::new();
+        for entry in std::fs::read_dir(&dir)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if let Some(rest) = name.strip_prefix("seg_") {
+                if let Some(num) = rest.strip_suffix(".idx") {
+                    if let Ok(n) = num.parse::<u32>() {
+                        segments.push(n);
+                    }
+                }
+            }
+        }
+        segments.sort_unstable();
+
+        let mut store = SegmentStore {
+            dir: dir.clone(),
+            current_seg: 0,
+            seg_entries: 0,
+            current_offset: 0,
+            locations: HashMap::new(),
+            total_counts: HashMap::new(),
+            ack_counts: HashMap::new(),
+        };
+        let mut recovered = Vec::new();
+
+        for seg in &segments {
+            let idx_path = store.idx_path(*seg);
+            let msg_path = store.msg_path(*seg);
+            let idx_bytes = std::fs::read(&idx_path)?;
+            let msg_bytes = std::fs::read(&msg_path)?;
+            let n_entries = (idx_bytes.len() / IDX_ENTRY_LEN as usize) as u32;
+            store.total_counts.insert(*seg, n_entries);
+
+            let mut slot = 0u64;
+            let mut chunk = idx_bytes.as_slice();
+            while chunk.len() >= IDX_ENTRY_LEN as usize {
+                let mut entry = &chunk[..IDX_ENTRY_LEN as usize];
+                let mut id_bytes = [0u8; 8];
+                entry.read_exact(&mut id_bytes)?;
+                let msg_id = u64::from_be_bytes(id_bytes);
+                let mut off_bytes = [0u8; 8];
+                entry.read_exact(&mut off_bytes)?;
+                let offset = u64::from_be_bytes(off_bytes);
+                let mut state_buf = [0u8; 1];
+                entry.read_exact(&mut state_buf)?;
+                let state = state_buf[0];
+
+                if state != 2 {
+                    // Re-read the message record from msg_bytes at `offset`.
+                    let rec = read_record(&msg_bytes, offset)?;
+                    recovered.push(RecoveredMessage {
+                        msg_id,
+                        properties: rec.0,
+                        body: rec.1,
+                    });
+                    store.locations.insert(msg_id, (*seg, slot));
+                } else {
+                    *store.ack_counts.entry(*seg).or_insert(0) += 1;
+                }
+                slot += 1;
+                chunk = &chunk[IDX_ENTRY_LEN as usize..];
+            }
+        }
+
+        // Resume appending in a fresh segment past the last one, so recovery +
+        // new appends never collide with a partially-acked recovered segment.
+        store.current_seg = segments.last().map(|s| s + 1).unwrap_or(0);
+        store.seg_entries = 0;
+        store.current_offset = 0;
+        Ok((store, recovered))
+    }
+}
+
+/// Parse one `[len][msg_id][props_len][props][body_len][body]` record starting
+/// at `offset` in `msg_bytes`. Returns (properties, body).
+fn read_record(msg_bytes: &[u8], offset: u64) -> std::io::Result<(BasicProperties, Vec<u8>)> {
+    let mut i = offset as usize;
+    if i + 4 > msg_bytes.len() {
+        return Err(truncated());
+    }
+    let _len = u32::from_be_bytes(msg_bytes[i..i + 4].try_into().unwrap());
+    i += 4;
+    i += 8; // skip msg_id (already known from the index)
+    let props_len = u32::from_be_bytes(
+        msg_bytes[i..i + 4].try_into().unwrap(),
+    ) as usize;
+    i += 4;
+    let mut props_cursor = &msg_bytes[i..i + props_len];
+    let properties = BasicProperties::decode(&mut props_cursor)
+        .map_err(|_| truncated())?;
+    i += props_len;
+    let body_len = u32::from_be_bytes(
+        msg_bytes[i..i + 4].try_into().unwrap(),
+    ) as usize;
+    i += 4;
+    let body = msg_bytes[i..i + body_len].to_vec();
+    Ok((properties, body))
+}
+
+fn truncated() -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::InvalidData, "truncated store record")
 }
 
 #[cfg(test)]
@@ -306,5 +418,87 @@ mod tests {
         s.append(1, &props(), b"a").unwrap();
         s.mark_delivered(1).unwrap();
         assert_eq!(read_state(&s, 0, 0), 1);
+    }
+
+    #[test]
+    fn recover_skips_acked_messages() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().to_path_buf();
+        {
+            let mut s = SegmentStore::create(dir.clone()).unwrap();
+            s.append(0, &props(), b"a").unwrap();
+            s.append(1, &props(), b"b").unwrap();
+            s.append(2, &props(), b"c").unwrap();
+            // Ack the middle one (won't full-GC since others remain).
+            s.mark_acked(1).unwrap();
+        }
+        let (mut _s, recovered) = SegmentStore::open(dir).unwrap();
+        assert_eq!(recovered.len(), 2);
+        assert_eq!(recovered[0].body, b"a");
+        assert_eq!(recovered[1].body, b"c");
+        assert!(recovered.iter().all(|m| m.msg_id != 1));
+    }
+
+    #[test]
+    fn recover_redelivers_delivered_state() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().to_path_buf();
+        {
+            let mut s = SegmentStore::create(dir.clone()).unwrap();
+            s.append(0, &props(), b"a").unwrap();
+            s.append(1, &props(), b"b").unwrap();
+            s.mark_delivered(0).unwrap();
+        }
+        let (_, recovered) = SegmentStore::open(dir).unwrap();
+        assert_eq!(recovered.len(), 2); // state=1 (delivered) is recovered
+    }
+
+    #[test]
+    fn recover_handles_gced_segment() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().to_path_buf();
+        {
+            let mut s = SegmentStore::create(dir.clone()).unwrap();
+            for i in 0..SEGMENT_MAX_ENTRIES as u64 {
+                s.append(i, &props(), b"x").unwrap();
+            }
+            for i in 0..SEGMENT_MAX_ENTRIES as u64 {
+                s.mark_acked(i).unwrap();
+            }
+            // seg_0 fully acked + GC'd. Append one more into a fresh segment.
+            s.append(SEGMENT_MAX_ENTRIES as u64, &props(), b"survivor").unwrap();
+        }
+        let (_, recovered) = SegmentStore::open(dir).unwrap();
+        assert_eq!(recovered.len(), 1);
+        assert_eq!(recovered[0].body, b"survivor");
+    }
+
+    #[test]
+    fn recover_empty_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().to_path_buf();
+        let (mut s, recovered) = SegmentStore::open(dir.clone()).unwrap();
+        assert!(recovered.is_empty());
+        // Store is usable for new appends (creates seg_0).
+        s.append(0, &props(), b"first").unwrap();
+        assert!(s.msg_path(0).exists());
+    }
+
+    #[test]
+    fn recover_preserves_properties() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().to_path_buf();
+        let p = BasicProperties {
+            delivery_mode: Some(2),
+            content_type: Some("text/plain".into()),
+            ..Default::default()
+        };
+        {
+            let mut s = SegmentStore::create(dir.clone()).unwrap();
+            s.append(0, &p, b"data").unwrap();
+        }
+        let (_, recovered) = SegmentStore::open(dir).unwrap();
+        assert_eq!(recovered.len(), 1);
+        assert_eq!(recovered[0].properties, p);
     }
 }
