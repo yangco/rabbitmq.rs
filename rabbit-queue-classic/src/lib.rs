@@ -147,6 +147,47 @@ impl SegmentStore {
     pub fn located_count(&self) -> usize {
         self.locations.len()
     }
+
+    /// Rewrite the state byte of `msg_id`'s index entry in place.
+    fn set_state(&self, msg_id: MsgId, state: u8) -> std::io::Result<()> {
+        let Some((seg, slot)) = self.locations.get(&msg_id) else {
+            return Ok(()); // not a persisted message (transient) — nothing to do
+        };
+        let mut idx = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(self.idx_path(*seg))?;
+        // State byte sits at slot*17 + 16.
+        idx.seek(SeekFrom::Start(slot * IDX_ENTRY_LEN + 16))?;
+        idx.write_all(&[state])?;
+        idx.flush()?;
+        idx.sync_all()?;
+        Ok(())
+    }
+
+    /// Mark a delivered (unacked) message. 对位: queue_index delivered state.
+    pub fn mark_delivered(&mut self, msg_id: MsgId) -> std::io::Result<()> {
+        self.set_state(msg_id, 1)
+    }
+
+    /// Mark a message acked; if the whole segment is now acked, reclaim its
+    /// files (whole-segment GC).
+    pub fn mark_acked(&mut self, msg_id: MsgId) -> std::io::Result<()> {
+        self.set_state(msg_id, 2)?;
+        let Some((seg, _)) = self.locations.get(&msg_id).copied() else {
+            return Ok(());
+        };
+        *self.ack_counts.entry(seg).or_insert(0) += 1;
+        self.locations.remove(&msg_id);
+        let total = *self.total_counts.get(&seg).unwrap_or(&0);
+        let acked = *self.ack_counts.get(&seg).unwrap_or(&0);
+        if acked >= total && total > 0 {
+            // Whole segment acked — reclaim files.
+            let _ = std::fs::remove_file(self.msg_path(seg));
+            let _ = std::fs::remove_file(self.idx_path(seg));
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -209,5 +250,61 @@ mod tests {
         let mut cursor = &buf[..];
         let decoded = BasicProperties::decode(&mut cursor).unwrap();
         assert_eq!(decoded, p);
+    }
+
+    fn read_state(s: &SegmentStore, seg: u32, slot: u64) -> u8 {
+        let mut idx = File::open(s.idx_path(seg)).unwrap();
+        idx.seek(SeekFrom::Start(slot * IDX_ENTRY_LEN + 16)).unwrap();
+        let mut b = [0u8; 1];
+        idx.read_exact(&mut b).unwrap();
+        b[0]
+    }
+
+    #[test]
+    fn mark_acked_updates_index_state() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut s = SegmentStore::create(tmp.path().to_path_buf()).unwrap();
+        // Two messages so acking one does NOT fully-ack the segment (else GC
+        // removes the file and the state byte is unobservable).
+        s.append(7, &props(), b"hi").unwrap();
+        s.append(8, &props(), b"yo").unwrap();
+        s.mark_acked(7).unwrap();
+        assert_eq!(read_state(&s, 0, 0), 2);
+        assert_eq!(read_state(&s, 0, 1), 0); // the other stays available
+    }
+
+    #[test]
+    fn whole_segment_gced_when_all_acked() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut s = SegmentStore::create(tmp.path().to_path_buf()).unwrap();
+        for i in 0..SEGMENT_MAX_ENTRIES as u64 {
+            s.append(i, &props(), b"x").unwrap();
+        }
+        for i in 0..SEGMENT_MAX_ENTRIES as u64 {
+            s.mark_acked(i).unwrap();
+        }
+        assert!(!s.msg_path(0).exists());
+        assert!(!s.idx_path(0).exists());
+        assert_eq!(s.located_count(), 0);
+    }
+
+    #[test]
+    fn partial_segment_not_gced() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut s = SegmentStore::create(tmp.path().to_path_buf()).unwrap();
+        s.append(0, &props(), b"a").unwrap();
+        s.append(1, &props(), b"b").unwrap();
+        s.mark_acked(0).unwrap();
+        assert!(s.msg_path(0).exists());
+        assert!(s.idx_path(0).exists());
+    }
+
+    #[test]
+    fn mark_delivered_sets_state_1() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut s = SegmentStore::create(tmp.path().to_path_buf()).unwrap();
+        s.append(1, &props(), b"a").unwrap();
+        s.mark_delivered(1).unwrap();
+        assert_eq!(read_state(&s, 0, 0), 1);
     }
 }
