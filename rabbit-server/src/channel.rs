@@ -42,6 +42,7 @@ pub enum ChannelMessage {
     Deliver {
         consumer_tag: String,
         msg_id: MsgId,
+        no_ack: bool,
         queue: ActorRef<QueueMessage>,
         exchange: String,
         routing_key: String,
@@ -69,6 +70,8 @@ pub struct ChannelState {
     writer: ActorRef<WriterMessage>,
     broker: SharedBroker,
     assembler: ContentAssembler,
+    /// Negotiated frame max; bounds assembled body size.
+    frame_max: u32,
     next_delivery_tag: u64,
     /// delivery_tag -> (queue actor, queue msg_id) for ack routing.
     unacked: HashMap<u64, (ActorRef<QueueMessage>, MsgId)>,
@@ -188,6 +191,18 @@ impl Channel {
                 };
                 let Some(queue_actor) = queue_actor else {
                     warn!(%queue, "basic.consume: queue not found");
+                    // Reply channel.close (NOT_FOUND) so the client does not hang.
+                    write_method(
+                        state,
+                        AmqpMethod::ChannelClose(
+                            amqp_codec::generated::ChannelCloseArgs {
+                                reply_code: 404,
+                                reply_text: format!("NOT_FOUND - no queue '{queue}'"),
+                                class_id: 60,
+                                method_id: 20,
+                            },
+                        ),
+                    );
                     return;
                 };
                 let _ = queue_actor.send_message(QueueMessage::AddConsumer(Consumer {
@@ -262,6 +277,7 @@ impl Actor for Channel {
             writer: args.writer,
             broker: args.broker,
             assembler: ContentAssembler::default(),
+            frame_max: crate::connection::FRAME_MIN_SIZE,
             next_delivery_tag: 0,
             unacked: HashMap::new(),
             consumers: HashMap::new(),
@@ -279,7 +295,7 @@ impl Actor for Channel {
                 self.on_method(method, myself.clone(), state).await;
             }
             ChannelMessage::ContentHeader { body_size, properties } => {
-                if let Some(a) = state.assembler.on_header(properties, body_size) {
+                if let Some(a) = state.assembler.on_header(properties, body_size, state.frame_max as u64) {
                     route_and_publish(state, a.exchange, a.routing_key, a.message);
                 }
             }
@@ -291,19 +307,24 @@ impl Actor for Channel {
             ChannelMessage::Deliver {
                 consumer_tag,
                 msg_id,
+                no_ack,
                 queue,
                 exchange,
                 routing_key,
                 message,
             } => {
                 let tag = next_tag(state);
-                state.unacked.insert(tag, (queue, msg_id));
+                if !no_ack {
+                    state.unacked.insert(tag, (queue, msg_id));
+                }
                 write_deliver(state, consumer_tag, tag, exchange, routing_key, &message);
             }
             ChannelMessage::GetResponse(gr) => {
                 if let Some(got) = gr.result {
                     let tag = next_tag(state);
-                    state.unacked.insert(tag, (gr.queue.clone(), got.msg_id));
+                    if !got.no_ack {
+                        state.unacked.insert(tag, (gr.queue.clone(), got.msg_id));
+                    }
                     let _ = state.writer.send_message(WriterMessage::WriteFrame(Frame::Method {
                         channel: state.channel,
                         method: AmqpMethod::BasicGetOk(BasicGetOkArgs {

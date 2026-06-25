@@ -197,17 +197,21 @@ impl ConnectionReader {
                 Ok(())
             }
             Frame::Header { channel, body_size, properties } => {
-                if let Some(ch) = state.channels.get(&channel) {
-                    let _ = ch.send_message(crate::channel::ChannelMessage::ContentHeader {
-                        body_size,
-                        properties,
-                    });
+                if state.conn_state == ConnectionState::Running {
+                    if let Some(ch) = state.channels.get(&channel) {
+                        let _ = ch.send_message(crate::channel::ChannelMessage::ContentHeader {
+                            body_size,
+                            properties,
+                        });
+                    }
                 }
                 Ok(())
             }
             Frame::Body { channel, data } => {
-                if let Some(ch) = state.channels.get(&channel) {
-                    let _ = ch.send_message(crate::channel::ChannelMessage::ContentBody(data));
+                if state.conn_state == ConnectionState::Running {
+                    if let Some(ch) = state.channels.get(&channel) {
+                        let _ = ch.send_message(crate::channel::ChannelMessage::ContentBody(data));
+                    }
                 }
                 Ok(())
             }

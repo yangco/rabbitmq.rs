@@ -28,6 +28,7 @@ pub struct QueuedMessage {
 #[derive(Debug, Clone)]
 pub struct GotMessage {
     pub msg_id: MsgId,
+    pub no_ack: bool,
     pub exchange: String,
     pub routing_key: String,
     pub message: ContentMessage,
@@ -97,15 +98,17 @@ impl Queue {
     fn deliver_to(state: &mut QueueState, idx: usize, qm: QueuedMessage) {
         let consumer = state.consumers[idx].clone();
         let msg_id = qm.msg_id;
+        let no_ack = consumer.no_ack;
         let deliver = ChannelMessage::Deliver {
             consumer_tag: consumer.consumer_tag,
             msg_id,
+            no_ack,
             queue: state.myself.clone(),
             exchange: qm.exchange.clone(),
             routing_key: qm.routing_key.clone(),
             message: qm.message.clone(),
         };
-        if !consumer.no_ack {
+        if !no_ack {
             state.unacked.insert(msg_id, qm);
         }
         let _ = consumer.channel.send_message(deliver);
@@ -185,6 +188,7 @@ impl Actor for Queue {
                     let remaining = state.messages.len() as u32;
                     let got = GotMessage {
                         msg_id: qm.msg_id,
+                        no_ack,
                         exchange: qm.exchange.clone(),
                         routing_key: qm.routing_key.clone(),
                         message: qm.message.clone(),

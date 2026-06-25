@@ -47,7 +47,15 @@ impl ContentAssembler {
 
     /// Called on the content-header frame. Returns an assembled message when
     /// the declared body size is zero; otherwise moves to `AwaitingBody`.
-    pub fn on_header(&mut self, properties: BasicProperties, body_size: u64) -> Option<Assembled> {
+    ///
+    /// `frame_max` bounds the declared body size — a malicious client declaring
+    /// an enormous body_size cannot make the assembler grow without bound. A
+    /// body_size above the cap is clamped down; the assembler will then complete
+    /// (and possibly drop a tail of bytes), which is acceptable for P2 since
+    /// legit clients never exceed frame_max. (RabbitMQ rejects oversized frames
+    /// at the framing layer; the cap here is the assembler's backstop.)
+    pub fn on_header(&mut self, properties: BasicProperties, body_size: u64, frame_max: u64) -> Option<Assembled> {
+        let body_size = body_size.min(frame_max);
         if let ContentAssembler::AwaitingHeader(p) = self {
             if body_size == 0 {
                 let assembled = Assembled {
@@ -115,7 +123,7 @@ mod tests {
     fn assembles_publish_header_body() {
         let mut a = ContentAssembler::default();
         a.on_publish(pp("x", "rk"));
-        assert!(a.on_header(props(), 5).is_none());
+        assert!(a.on_header(props(), 5, 1<<20).is_none());
         assert!(a.on_body(b"hel").is_none());
         let assembled = a.on_body(b"lo").expect("body should complete");
         assert_eq!(assembled.message.body.as_ref(), b"hello");
@@ -128,7 +136,7 @@ mod tests {
     fn zero_body_size_assembles_on_header() {
         let mut a = ContentAssembler::default();
         a.on_publish(pp("", "q"));
-        let assembled = a.on_header(props(), 0).expect("zero body assembles on header");
+        let assembled = a.on_header(props(), 0, 1<<20).expect("zero body assembles on header");
         assert!(assembled.message.body.is_empty());
         assert!(matches!(a, ContentAssembler::Idle));
     }
@@ -143,7 +151,7 @@ mod tests {
     #[test]
     fn ignores_header_when_idle() {
         let mut a = ContentAssembler::default();
-        assert!(a.on_header(props(), 10).is_none());
+        assert!(a.on_header(props(), 10, 1<<20).is_none());
         assert!(matches!(a, ContentAssembler::Idle));
     }
 }
