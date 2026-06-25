@@ -433,6 +433,7 @@ dependencies = [
  "rabbit-queue-classic",
  "rabbitmq-common",
  "ractor",
+ "tempfile",
  "thiserror",
  "tokio",
  "tracing",

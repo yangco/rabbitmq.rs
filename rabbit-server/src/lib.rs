@@ -10,5 +10,6 @@ pub mod connection;
 pub mod content;
 pub mod node_sup;
 pub mod queue;
+pub mod storage;
 
 pub use connection::writer::{ConnectionWriter, WriterMessage};
