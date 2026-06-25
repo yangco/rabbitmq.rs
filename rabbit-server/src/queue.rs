@@ -83,6 +83,16 @@ pub struct QueueState {
     pub next_msg_id: MsgId,
     /// This queue's own actor ref (for embedding in delivery / get replies).
     pub myself: ActorRef<QueueMessage>,
+    /// Durable backing store; None for non-durable/transient queues.
+    pub backing: Option<Box<dyn rabbit_queue_classic::BackingQueue>>,
+}
+
+/// Startup arguments for a queue actor.
+pub struct QueueArgs {
+    /// Durable backing store if the queue is durable.
+    pub backing: Option<Box<dyn rabbit_queue_classic::BackingQueue>>,
+    /// Messages recovered from disk on startup (re-enqueued before serving).
+    pub recovered: Vec<rabbit_queue_classic::RecoveredMessage>,
 }
 
 /// Queue actor. 对位: rabbit_amqqueue_process.
@@ -109,6 +119,10 @@ impl Queue {
             message: qm.message.clone(),
         };
         if !no_ack {
+            // Persist delivered state for the durable backing (crash re-deliver).
+            if let Some(b) = state.backing.as_mut() {
+                let _ = b.mark_delivered(msg_id);
+            }
             state.unacked.insert(msg_id, qm);
         }
         let _ = consumer.channel.send_message(deliver);
@@ -128,20 +142,36 @@ impl Queue {
 impl Actor for Queue {
     type Msg = QueueMessage;
     type State = QueueState;
-    type Arguments = ();
+    type Arguments = QueueArgs;
 
     async fn pre_start(
         &self,
         myself: ActorRef<Self::Msg>,
-        _: (),
+        args: QueueArgs,
     ) -> Result<Self::State, ActorProcessingErr> {
+        // next_msg_id must continue past any recovered id (recovered ids are
+        // preserved on disk under their original msg_id).
+        let max_id = args.recovered.iter().map(|m| m.msg_id).max().unwrap_or(0);
+        let mut messages: VecDeque<QueuedMessage> = VecDeque::with_capacity(args.recovered.len());
+        for m in args.recovered {
+            messages.push_back(QueuedMessage {
+                msg_id: m.msg_id,
+                exchange: String::new(),
+                routing_key: String::new(),
+                message: amqp_codec::ContentMessage {
+                    properties: m.properties,
+                    body: bytes::Bytes::from(m.body),
+                },
+            });
+        }
         Ok(QueueState {
-            messages: VecDeque::new(),
+            messages,
             consumers: Vec::new(),
             next_consumer: 0,
             unacked: HashMap::new(),
-            next_msg_id: 0,
+            next_msg_id: max_id,
             myself,
+            backing: args.backing,
         })
     }
 
@@ -158,6 +188,13 @@ impl Actor for Queue {
                 message,
             } => {
                 let msg_id = Self::alloc_msg_id(state);
+                // Persist if persistent (delivery_mode==2) and durable-backed.
+                let persistent = message.properties.delivery_mode == Some(2);
+                if persistent {
+                    if let Some(b) = state.backing.as_mut() {
+                        let _ = b.append(msg_id, &message.properties, &message.body);
+                    }
+                }
                 let qm = QueuedMessage {
                     msg_id,
                     exchange,
@@ -205,6 +242,9 @@ impl Actor for Queue {
                 }));
             }
             QueueMessage::Ack(msg_id) => {
+                if let Some(b) = state.backing.as_mut() {
+                    let _ = b.mark_acked(msg_id);
+                }
                 state.unacked.remove(&msg_id);
             }
         }

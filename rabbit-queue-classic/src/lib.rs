@@ -302,6 +302,23 @@ fn truncated() -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::InvalidData, "truncated store record")
 }
 
+impl BackingQueue for SegmentStore {
+    fn append(
+        &mut self,
+        msg_id: MsgId,
+        properties: &BasicProperties,
+        body: &[u8],
+    ) -> std::io::Result<()> {
+        SegmentStore::append(self, msg_id, properties, body)
+    }
+    fn mark_delivered(&mut self, msg_id: MsgId) -> std::io::Result<()> {
+        SegmentStore::mark_delivered(self, msg_id)
+    }
+    fn mark_acked(&mut self, msg_id: MsgId) -> std::io::Result<()> {
+        SegmentStore::mark_acked(self, msg_id)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -25,7 +25,7 @@ use tracing::{debug, warn};
 use crate::broker::SharedBroker;
 use crate::connection::writer::WriterMessage;
 use crate::content::{ContentAssembler, PendingPublish};
-use crate::queue::{Consumer, GetResponse, MsgId, Queue, QueueMessage};
+use crate::queue::{Consumer, GetResponse, MsgId, Queue, QueueArgs, QueueMessage};
 
 /// Messages handled by a channel actor.
 pub enum ChannelMessage {
@@ -118,11 +118,13 @@ impl Channel {
                 exchange, type_, durable, ..
             }) => {
                 let et = parse_exchange_type(&type_).unwrap_or(ExchangeType::Direct);
-                state.broker.write().unwrap().declare_exchange(Exchange {
+                if let Err(e) = state.broker.write().unwrap().declare_exchange(Exchange {
                     name: exchange,
                     exchange_type: et,
                     durable,
-                });
+                }) {
+                    warn!(error = ?e, "declare_exchange persist failed");
+                }
                 write_method(state, AmqpMethod::ExchangeDeclareOk);
             }
             AmqpMethod::QueueDeclare(QueueDeclareArgs {
@@ -137,14 +139,39 @@ impl Channel {
                 } else {
                     queue
                 };
-                let (queue_ref, _handle) = match Actor::spawn(None, Queue, ()).await {
-                    Ok(v) => v,
-                    Err(e) => {
-                        warn!(error = ?e, "failed to spawn queue actor");
-                        return;
+                // Durable queues get a SegmentStore backing (fresh, empty here;
+                // recovery uses SegmentStore::open on startup).
+                let backing: Option<Box<dyn rabbit_queue_classic::BackingQueue>> = if durable {
+                    let dir = state
+                        .broker
+                        .read()
+                        .unwrap()
+                        .data_dir()
+                        .map(|d| d.queue_dir(&name));
+                    match dir {
+                        Some(d) => match rabbit_queue_classic::SegmentStore::create(d) {
+                            Ok(s) => Some(Box::new(s)),
+                            Err(e) => {
+                                warn!(error = ?e, "failed to create SegmentStore; queue non-durable");
+                                None
+                            }
+                        },
+                        None => None,
                     }
+                } else {
+                    None
                 };
-                state.broker.write().unwrap().declare_queue(
+                let (queue_ref, _handle) =
+                    match Actor::spawn(None, Queue, QueueArgs { backing, recovered: Vec::new() })
+                        .await
+                    {
+                        Ok(v) => v,
+                        Err(e) => {
+                            warn!(error = ?e, "failed to spawn queue actor");
+                            return;
+                        }
+                    };
+                if let Err(e) = state.broker.write().unwrap().declare_queue(
                     QueueMeta {
                         name: name.clone(),
                         durable,
@@ -152,7 +179,9 @@ impl Channel {
                         auto_delete,
                     },
                     queue_ref,
-                );
+                ) {
+                    warn!(error = ?e, "declare_queue persist failed");
+                }
                 write_method(
                     state,
                     AmqpMethod::QueueDeclareOk(QueueDeclareOkArgs {
@@ -165,12 +194,14 @@ impl Channel {
             AmqpMethod::QueueBind(QueueBindArgs {
                 queue, exchange, routing_key, arguments, ..
             }) => {
-                state
+                if let Err(e) = state
                     .broker
                     .write()
                     .unwrap()
-                    .meta
-                    .bind(&queue, &exchange, &routing_key, arguments);
+                    .bind(&queue, &exchange, &routing_key, arguments)
+                {
+                    warn!(error = ?e, "bind persist failed");
+                }
                 write_method(state, AmqpMethod::QueueBindOk);
             }
             AmqpMethod::BasicConsume(BasicConsumeArgs {

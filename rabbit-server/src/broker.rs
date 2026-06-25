@@ -4,24 +4,40 @@
 //! 对位: the in-memory portion of rabbit_db_exchange/queue/binding that maps
 //! names to live queue processes. rabbit-core's `Metadata` holds the pure
 //! declaration records + routing; this struct adds the `ActorRef<QueueMessage>`
-//! registry that rabbit-core cannot (it has no actor types).
+//! registry that rabbit-core cannot (it has no actor types). Durable entities
+//! are also appended to the on-disk [`MetaWal`] when present.
 
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 
 use rabbit_core::metadata::{Exchange, Metadata, QueueMeta};
+use rabbitmq_common::ExchangeType;
 use ractor::ActorRef;
 
 use crate::queue::QueueMessage;
+use crate::storage::{DataDir, MetaWal};
 
 pub type SharedBroker = Arc<RwLock<Broker>>;
 
-#[derive(Default)]
 pub struct Broker {
     /// Pure exchange/queue/binding metadata + routing.
     pub meta: Metadata,
     /// Queue name -> live queue actor.
     pub queue_actors: HashMap<String, ActorRef<QueueMessage>>,
+    /// On-disk durable-metadata log. `None` for purely in-memory brokers.
+    meta_wal: Option<MetaWal>,
+    data_dir: Option<DataDir>,
+}
+
+impl Default for Broker {
+    fn default() -> Self {
+        Broker {
+            meta: Metadata::new(),
+            queue_actors: HashMap::new(),
+            meta_wal: None,
+            data_dir: None,
+        }
+    }
 }
 
 impl Broker {
@@ -29,20 +45,100 @@ impl Broker {
         Self::default()
     }
 
-    /// A fresh shared broker for a broker instance.
+    /// A fresh in-memory shared broker (no persistence). For tests that don't
+    /// exercise durability.
     pub fn shared() -> SharedBroker {
         Arc::new(RwLock::new(Self::new()))
     }
 
-    pub fn declare_exchange(&mut self, exchange: Exchange) {
-        self.meta.declare_exchange(exchange);
+    /// A shared broker backed by `data_dir` (durable entities persisted).
+    pub fn shared_with_data(data_dir: DataDir) -> std::io::Result<SharedBroker> {
+        std::fs::create_dir_all(data_dir.queues_dir())?;
+        Ok(Arc::new(RwLock::new(Broker {
+            meta: Metadata::new(),
+            queue_actors: HashMap::new(),
+            meta_wal: Some(MetaWal::new(data_dir.meta_wal())),
+            data_dir: Some(data_dir),
+        })))
     }
 
-    /// Register a queue's metadata and its live actor together.
-    pub fn declare_queue(&mut self, meta: QueueMeta, actor: ActorRef<QueueMessage>) {
+    pub fn data_dir(&self) -> Option<&DataDir> {
+        self.data_dir.as_ref()
+    }
+    pub fn meta_wal(&self) -> Option<&MetaWal> {
+        self.meta_wal.as_ref()
+    }
+
+    /// Declare an exchange; if durable, persist to the WAL.
+    pub fn declare_exchange(&mut self, exchange: Exchange) -> std::io::Result<()> {
+        let durable = exchange.durable;
+        let et = exchange.exchange_type;
+        let name = exchange.name.clone();
+        self.meta.declare_exchange(exchange);
+        if durable {
+            if let Some(wal) = &self.meta_wal {
+                wal.append(&crate::storage::MetaOp::DeclareExchange {
+                    name,
+                    exchange_type: et,
+                    durable,
+                })?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Register a queue's metadata and its live actor together. If durable,
+    /// persist a DeclareQueue op.
+    pub fn declare_queue(
+        &mut self,
+        meta: QueueMeta,
+        actor: ActorRef<QueueMessage>,
+    ) -> std::io::Result<()> {
         let name = meta.name.clone();
+        let durable = meta.durable;
+        let exclusive = meta.exclusive;
+        let auto_delete = meta.auto_delete;
         self.meta.declare_queue(meta);
-        self.queue_actors.insert(name, actor);
+        self.queue_actors.insert(name.clone(), actor);
+        if durable {
+            if let Some(wal) = &self.meta_wal {
+                wal.append(&crate::storage::MetaOp::DeclareQueue {
+                    name,
+                    durable,
+                    exclusive,
+                    auto_delete,
+                })?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Bind a queue to an exchange; persisted if the exchange is durable.
+    pub fn bind(
+        &mut self,
+        queue: &str,
+        exchange: &str,
+        routing_key: &str,
+        arguments: amqp_codec::domain::FieldTable,
+    ) -> std::io::Result<()> {
+        let exchange_durable = self
+            .meta
+            .exchanges
+            .get(exchange)
+            .map(|e| e.durable)
+            .unwrap_or(false);
+        self.meta.bind(queue, exchange, routing_key, arguments.clone());
+        if exchange_durable {
+            if let Some(wal) = &self.meta_wal {
+                wal.append(&crate::storage::MetaOp::Bind {
+                    queue: queue.into(),
+                    exchange: exchange.into(),
+                    routing_key: routing_key.into(),
+                    arguments,
+                })?;
+            }
+        }
+        Ok(())
     }
 
     /// Look up a queue's live actor by name.
@@ -74,5 +170,11 @@ impl Broker {
             .into_iter()
             .filter_map(|name| self.queue_actors.get(&name).cloned())
             .collect()
+    }
+
+    /// Test helper: exchange-type accessor for assertions.
+    #[doc(hidden)]
+    pub fn exchange_type(&self, name: &str) -> Option<ExchangeType> {
+        self.meta.exchanges.get(name).map(|e| e.exchange_type)
     }
 }
