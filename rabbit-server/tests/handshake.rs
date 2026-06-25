@@ -75,7 +75,7 @@ async fn spawn_broker() -> std::net::SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
-        serve_listener(listener).await;
+        serve_listener(listener, rabbit_server::broker::Broker::shared()).await;
     });
     addr
 }

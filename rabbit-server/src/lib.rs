@@ -4,9 +4,11 @@
 //! rabbit_amqp_writer.erl, rabbit_channel.erl. The binary in `main.rs` is a
 //! thin entrypoint over this crate.
 
+pub mod broker;
 pub mod channel;
 pub mod connection;
 pub mod content;
 pub mod node_sup;
+pub mod queue;
 
 pub use connection::writer::{ConnectionWriter, WriterMessage};

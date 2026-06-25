@@ -46,15 +46,18 @@ pub enum ReaderMessage {
     HeartbeatTimeout,
 }
 
-/// Inputs to start a connection reader: the read half + the writer's actor ref.
+/// Inputs to start a connection reader: the read half, the writer's actor ref,
+/// and the shared broker state (metadata + queue actors).
 pub struct ReaderArgs {
     pub read_half: OwnedReadHalf,
     pub writer: ActorRef<WriterMessage>,
+    pub broker: crate::broker::SharedBroker,
 }
 
 /// Per-connection mutable state.
 pub struct ReaderState {
     writer: ActorRef<WriterMessage>,
+    broker: crate::broker::SharedBroker,
     conn_state: ConnectionState,
     /// Authenticated username, set after StartOk.
     username: Option<String>,
@@ -90,6 +93,7 @@ impl Actor for ConnectionReader {
         });
         Ok(ReaderState {
             writer: args.writer,
+            broker: args.broker,
             conn_state: ConnectionState::WaitingHeader,
             username: None,
             frame_max: FRAME_MIN_SIZE,
@@ -192,9 +196,19 @@ impl ConnectionReader {
                 debug!("heartbeat received");
                 Ok(())
             }
-            Frame::Header { .. } | Frame::Body { .. } => {
-                // Content frames arrive in P2 with basic.publish; ignored in P1.
-                debug!("content frame ignored in P1");
+            Frame::Header { channel, body_size, properties } => {
+                if let Some(ch) = state.channels.get(&channel) {
+                    let _ = ch.send_message(crate::channel::ChannelMessage::ContentHeader {
+                        body_size,
+                        properties,
+                    });
+                }
+                Ok(())
+            }
+            Frame::Body { channel, data } => {
+                if let Some(ch) = state.channels.get(&channel) {
+                    let _ = ch.send_message(crate::channel::ChannelMessage::ContentBody(data));
+                }
                 Ok(())
             }
         }
@@ -330,6 +344,7 @@ impl ConnectionReader {
                 ChannelArgs {
                     channel,
                     writer: state.writer.clone(),
+                    broker: state.broker.clone(),
                 },
             )
             .await?;
@@ -522,6 +537,7 @@ mod tests {
             ReaderArgs {
                 read_half,
                 writer: writer_ref,
+                broker: crate::broker::Broker::shared(),
             },
         )
         .await

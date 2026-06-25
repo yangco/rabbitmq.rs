@@ -1,0 +1,209 @@
+//! Per-queue actor: message backlog, consumers, and unacked tracking.
+//!
+//! 对位: deps/rabbit/src/rabbit_amqqueue_process.erl. One actor per AMQP queue.
+//! P2 scope: in-memory backlog, round-robin consumer push, basic.get pull,
+//! manual + automatic ack. No prefetch/flow control (P5), no persistence (P4).
+
+use std::collections::{HashMap, VecDeque};
+
+use amqp_codec::ContentMessage;
+use ractor::{Actor, ActorProcessingErr, ActorRef};
+use tracing::debug;
+
+use crate::channel::ChannelMessage;
+
+/// Server-internal message id (independent of the per-channel delivery_tag).
+pub type MsgId = u64;
+
+/// A message held in the queue, with routing context + internal id.
+#[derive(Debug, Clone)]
+pub struct QueuedMessage {
+    pub msg_id: MsgId,
+    pub exchange: String,
+    pub routing_key: String,
+    pub message: ContentMessage,
+}
+
+/// A message pulled via basic.get, returned to the requesting channel.
+#[derive(Debug, Clone)]
+pub struct GotMessage {
+    pub msg_id: MsgId,
+    pub exchange: String,
+    pub routing_key: String,
+    pub message: ContentMessage,
+    pub message_count: u32,
+}
+
+/// Reply to a basic.get. `queue` lets the channel record unacked[delivery_tag]
+/// = (queue, msg_id) for ack routing.
+#[derive(Debug, Clone)]
+pub struct GetResponse {
+    pub result: Option<GotMessage>,
+    pub queue: ActorRef<QueueMessage>,
+}
+
+/// A registered consumer.
+#[derive(Debug, Clone)]
+pub struct Consumer {
+    /// Channel to deliver to.
+    pub channel: ActorRef<ChannelMessage>,
+    pub consumer_tag: String,
+    pub no_ack: bool,
+}
+
+/// Messages handled by the queue actor.
+pub enum QueueMessage {
+    /// Enqueue a message (routed from a publish).
+    Publish {
+        exchange: String,
+        routing_key: String,
+        message: ContentMessage,
+    },
+    /// Register a consumer; backlog is flushed to it.
+    AddConsumer(Consumer),
+    /// Remove a consumer by tag.
+    CancelConsumer(String),
+    /// Pull one message (basic.get). `no_ack` matches the client's basic.get.
+    Get {
+        reply: ActorRef<ChannelMessage>,
+        no_ack: bool,
+    },
+    /// Acknowledge (free) an unacked message by msg_id.
+    Ack(MsgId),
+}
+
+pub struct QueueState {
+    pub messages: VecDeque<QueuedMessage>,
+    pub consumers: Vec<Consumer>,
+    /// Round-robin cursor into `consumers`.
+    pub next_consumer: usize,
+    /// msg_id -> unacked message (manual-ack deliveries awaiting basic.ack).
+    pub unacked: HashMap<MsgId, QueuedMessage>,
+    pub next_msg_id: MsgId,
+    /// This queue's own actor ref (for embedding in delivery / get replies).
+    pub myself: ActorRef<QueueMessage>,
+}
+
+/// Queue actor. 对位: rabbit_amqqueue_process.
+pub struct Queue;
+
+impl Queue {
+    fn alloc_msg_id(state: &mut QueueState) -> MsgId {
+        state.next_msg_id += 1;
+        state.next_msg_id
+    }
+
+    /// Deliver `qm` to consumer `idx`; track unacked if manual-ack.
+    fn deliver_to(state: &mut QueueState, idx: usize, qm: QueuedMessage) {
+        let consumer = state.consumers[idx].clone();
+        let msg_id = qm.msg_id;
+        let deliver = ChannelMessage::Deliver {
+            consumer_tag: consumer.consumer_tag,
+            msg_id,
+            queue: state.myself.clone(),
+            exchange: qm.exchange.clone(),
+            routing_key: qm.routing_key.clone(),
+            message: qm.message.clone(),
+        };
+        if !consumer.no_ack {
+            state.unacked.insert(msg_id, qm);
+        }
+        let _ = consumer.channel.send_message(deliver);
+    }
+
+    /// Deliver the backlog to available consumers, round-robin.
+    fn pump(state: &mut QueueState) {
+        while !state.messages.is_empty() && !state.consumers.is_empty() {
+            let idx = state.next_consumer % state.consumers.len();
+            state.next_consumer = state.next_consumer.wrapping_add(1);
+            let qm = state.messages.pop_front().expect("non-empty checked above");
+            Self::deliver_to(state, idx, qm);
+        }
+    }
+}
+
+impl Actor for Queue {
+    type Msg = QueueMessage;
+    type State = QueueState;
+    type Arguments = ();
+
+    async fn pre_start(
+        &self,
+        myself: ActorRef<Self::Msg>,
+        _: (),
+    ) -> Result<Self::State, ActorProcessingErr> {
+        Ok(QueueState {
+            messages: VecDeque::new(),
+            consumers: Vec::new(),
+            next_consumer: 0,
+            unacked: HashMap::new(),
+            next_msg_id: 0,
+            myself,
+        })
+    }
+
+    async fn handle(
+        &self,
+        _myself: ActorRef<Self::Msg>,
+        msg: Self::Msg,
+        state: &mut Self::State,
+    ) -> Result<(), ActorProcessingErr> {
+        match msg {
+            QueueMessage::Publish {
+                exchange,
+                routing_key,
+                message,
+            } => {
+                let msg_id = Self::alloc_msg_id(state);
+                let qm = QueuedMessage {
+                    msg_id,
+                    exchange,
+                    routing_key,
+                    message,
+                };
+                if state.consumers.is_empty() {
+                    state.messages.push_back(qm);
+                } else {
+                    let idx = state.next_consumer % state.consumers.len();
+                    state.next_consumer = state.next_consumer.wrapping_add(1);
+                    Self::deliver_to(state, idx, qm);
+                }
+            }
+            QueueMessage::AddConsumer(consumer) => {
+                debug!(consumer_tag = %consumer.consumer_tag, "consumer added");
+                state.consumers.push(consumer);
+                Self::pump(state);
+            }
+            QueueMessage::CancelConsumer(tag) => {
+                state.consumers.retain(|c| c.consumer_tag != tag);
+                if state.next_consumer > state.consumers.len() {
+                    state.next_consumer = 0;
+                }
+            }
+            QueueMessage::Get { reply, no_ack } => {
+                let result = state.messages.pop_front().map(|qm| {
+                    let remaining = state.messages.len() as u32;
+                    let got = GotMessage {
+                        msg_id: qm.msg_id,
+                        exchange: qm.exchange.clone(),
+                        routing_key: qm.routing_key.clone(),
+                        message: qm.message.clone(),
+                        message_count: remaining,
+                    };
+                    if !no_ack {
+                        state.unacked.insert(qm.msg_id, qm);
+                    }
+                    got
+                });
+                let _ = reply.send_message(ChannelMessage::GetResponse(GetResponse {
+                    result,
+                    queue: state.myself.clone(),
+                }));
+            }
+            QueueMessage::Ack(msg_id) => {
+                state.unacked.remove(&msg_id);
+            }
+        }
+        Ok(())
+    }
+}

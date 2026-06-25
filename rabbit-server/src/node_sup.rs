@@ -83,12 +83,14 @@ async fn run_accept_loop(sup: ActorRef<NodeSupMessage>, bind: String) {
             return;
         }
     };
-    serve_listener(listener).await;
+    serve_listener(listener, crate::broker::Broker::shared()).await;
 }
 
 /// Accept connections on an existing listener. Exposed so tests can bind a
 /// listener on an ephemeral port and drive the real broker against it.
-pub async fn serve_listener(listener: TcpListener) {
+/// `broker` is shared across all connections (so queues declared on one
+/// connection are visible to others).
+pub async fn serve_listener(listener: TcpListener, broker: crate::broker::SharedBroker) {
     let mut conn_id: u64 = 0;
     loop {
         match listener.accept().await {
@@ -96,8 +98,9 @@ pub async fn serve_listener(listener: TcpListener) {
                 conn_id += 1;
                 info!(conn_id, %peer, "connection accepted");
                 let (read_half, write_half) = sock.into_split();
+                let broker = broker.clone();
                 tokio::spawn(async move {
-                    if let Err(e) = spawn_connection(read_half, write_half).await {
+                    if let Err(e) = spawn_connection(read_half, write_half, broker).await {
                         error!(error = ?e, "connection setup failed");
                     }
                 });
@@ -114,6 +117,7 @@ pub async fn serve_listener(listener: TcpListener) {
 async fn spawn_connection(
     read_half: tokio::net::tcp::OwnedReadHalf,
     write_half: tokio::net::tcp::OwnedWriteHalf,
+    broker: crate::broker::SharedBroker,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let (writer_ref, writer_handle) = Actor::spawn(None, ConnectionWriter, write_half).await?;
     let (_reader_ref, reader_handle) = Actor::spawn(
@@ -122,6 +126,7 @@ async fn spawn_connection(
         ReaderArgs {
             read_half,
             writer: writer_ref,
+            broker,
         },
     )
     .await?;

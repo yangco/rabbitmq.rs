@@ -1,20 +1,54 @@
-//! Per-channel actor.
+//! Per-channel actor: AMQP method handling for basic.publish/consume/get/ack
+//! and exchange/queue declare/bind, plus content-frame assembly.
 //!
 //! 对位: deps/rabbit/src/rabbit_channel.erl. One actor per AMQP channel.
-//! P1 scope: Channel.Open → Channel.OpenOk, Channel.Close → Channel.CloseOk.
-//! Publish/consume/routing land in P2.
+//! delivery_tag is assigned per-channel (matches rabbit_channel's
+//! next_delivery_tag); the channel records `unacked[delivery_tag]` mapping to
+//! the originating queue actor + the queue's internal msg_id for ack routing.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use amqp_codec::frame::Frame;
-use amqp_codec::generated::{AmqpMethod, ChannelOpenOkArgs};
+use amqp_codec::generated::{
+    AmqpMethod, BasicAckArgs, BasicCancelArgs, BasicCancelOkArgs, BasicConsumeArgs,
+    BasicConsumeOkArgs, BasicDeliverArgs, BasicGetArgs, BasicGetEmptyArgs, BasicGetOkArgs,
+    BasicProperties, BasicPublishArgs, ChannelOpenOkArgs, ExchangeDeclareArgs, QueueBindArgs,
+    QueueDeclareArgs, QueueDeclareOkArgs,
+};
+use bytes::Bytes;
 use ractor::{Actor, ActorProcessingErr, ActorRef};
-use tracing::{debug, info};
+use rabbit_core::metadata::{Exchange, QueueMeta};
+use rabbitmq_common::ExchangeType;
+use tracing::{debug, warn};
 
+use crate::broker::SharedBroker;
 use crate::connection::writer::WriterMessage;
+use crate::content::{ContentAssembler, PendingPublish};
+use crate::queue::{Consumer, GetResponse, MsgId, Queue, QueueMessage};
 
-/// Messages accepted by a channel actor.
+/// Messages handled by a channel actor.
 pub enum ChannelMessage {
     /// A method frame addressed to this channel.
     MethodFrame(AmqpMethod),
+    /// Content-header frame (follows a basic.publish).
+    ContentHeader {
+        body_size: u64,
+        properties: BasicProperties,
+    },
+    /// Content-body frame (one or more follow the content header).
+    ContentBody(Bytes),
+    /// A message pushed to a consumer by a queue actor.
+    Deliver {
+        consumer_tag: String,
+        msg_id: MsgId,
+        queue: ActorRef<QueueMessage>,
+        exchange: String,
+        routing_key: String,
+        message: amqp_codec::ContentMessage,
+    },
+    /// Reply to a basic.get from a queue actor.
+    GetResponse(GetResponse),
     /// Force-stop the channel (e.g. connection closing).
     Close,
 }
@@ -23,15 +57,195 @@ pub enum ChannelMessage {
 pub struct ChannelArgs {
     pub channel: u16,
     pub writer: ActorRef<WriterMessage>,
+    pub broker: SharedBroker,
 }
 
+/// Server-generated consumer-tag sequence (per broker process).
+static CONSUMER_TAG_SEQ: AtomicU64 = AtomicU64::new(0);
+static GENERATED_QUEUE_SEQ: AtomicU64 = AtomicU64::new(0);
+
 pub struct ChannelState {
-    pub channel: u16,
-    pub writer: ActorRef<WriterMessage>,
+    channel: u16,
+    writer: ActorRef<WriterMessage>,
+    broker: SharedBroker,
+    assembler: ContentAssembler,
+    next_delivery_tag: u64,
+    /// delivery_tag -> (queue actor, queue msg_id) for ack routing.
+    unacked: HashMap<u64, (ActorRef<QueueMessage>, MsgId)>,
+    /// consumer_tag -> queue actor (for cancel + bookkeeping).
+    consumers: HashMap<String, ActorRef<QueueMessage>>,
 }
 
 /// Channel actor. 对位: rabbit_channel process.
 pub struct Channel;
+
+impl Channel {
+    /// Handle an AMQP method frame. `myself` is the channel's own actor ref so
+    /// it can register itself as a consumer / get-reply target.
+    async fn on_method(
+        &self,
+        method: AmqpMethod,
+        myself: ActorRef<ChannelMessage>,
+        state: &mut ChannelState,
+    ) {
+        match method {
+            AmqpMethod::ChannelOpen(_) => {
+                write_method(
+                    state,
+                    AmqpMethod::ChannelOpenOk(ChannelOpenOkArgs {
+                        channel_id: Vec::new(),
+                    }),
+                );
+            }
+            AmqpMethod::ChannelClose(args) => {
+                debug!(channel = state.channel, reply_code = args.reply_code, "channel.close");
+                write_method(state, AmqpMethod::ChannelCloseOk);
+            }
+            AmqpMethod::BasicPublish(BasicPublishArgs {
+                exchange, routing_key, ..
+            }) => {
+                state.assembler.on_publish(PendingPublish {
+                    exchange,
+                    routing_key,
+                    mandatory: false,
+                    immediate: false,
+                });
+            }
+            AmqpMethod::ExchangeDeclare(ExchangeDeclareArgs {
+                exchange, type_, durable, ..
+            }) => {
+                let et = parse_exchange_type(&type_).unwrap_or(ExchangeType::Direct);
+                state.broker.write().unwrap().declare_exchange(Exchange {
+                    name: exchange,
+                    exchange_type: et,
+                    durable,
+                });
+                write_method(state, AmqpMethod::ExchangeDeclareOk);
+            }
+            AmqpMethod::QueueDeclare(QueueDeclareArgs {
+                queue,
+                durable,
+                exclusive,
+                auto_delete,
+                ..
+            }) => {
+                let name = if queue.is_empty() {
+                    gen_queue_name()
+                } else {
+                    queue
+                };
+                let (queue_ref, _handle) = match Actor::spawn(None, Queue, ()).await {
+                    Ok(v) => v,
+                    Err(e) => {
+                        warn!(error = ?e, "failed to spawn queue actor");
+                        return;
+                    }
+                };
+                state.broker.write().unwrap().declare_queue(
+                    QueueMeta {
+                        name: name.clone(),
+                        durable,
+                        exclusive,
+                        auto_delete,
+                    },
+                    queue_ref,
+                );
+                write_method(
+                    state,
+                    AmqpMethod::QueueDeclareOk(QueueDeclareOkArgs {
+                        queue: name,
+                        message_count: 0,
+                        consumer_count: 0,
+                    }),
+                );
+            }
+            AmqpMethod::QueueBind(QueueBindArgs {
+                queue, exchange, routing_key, ..
+            }) => {
+                state
+                    .broker
+                    .write()
+                    .unwrap()
+                    .meta
+                    .bind(&queue, &exchange, &routing_key);
+                write_method(state, AmqpMethod::QueueBindOk);
+            }
+            AmqpMethod::BasicConsume(BasicConsumeArgs {
+                queue,
+                consumer_tag,
+                no_ack,
+                ..
+            }) => {
+                let (queue_actor, ctag) = {
+                    let broker = state.broker.read().unwrap();
+                    let actor = broker.queue_actor(&queue);
+                    let tag = if consumer_tag.is_empty() {
+                        gen_consumer_tag()
+                    } else {
+                        consumer_tag
+                    };
+                    (actor, tag)
+                };
+                let Some(queue_actor) = queue_actor else {
+                    warn!(%queue, "basic.consume: queue not found");
+                    return;
+                };
+                let _ = queue_actor.send_message(QueueMessage::AddConsumer(Consumer {
+                    channel: myself.clone(),
+                    consumer_tag: ctag.clone(),
+                    no_ack,
+                }));
+                state.consumers.insert(ctag.clone(), queue_actor);
+                write_method(
+                    state,
+                    AmqpMethod::BasicConsumeOk(BasicConsumeOkArgs { consumer_tag: ctag }),
+                );
+            }
+            AmqpMethod::BasicCancel(BasicCancelArgs { consumer_tag, nowait }) => {
+                if let Some(queue_actor) = state.consumers.remove(&consumer_tag) {
+                    let _ = queue_actor.send_message(QueueMessage::CancelConsumer(consumer_tag.clone()));
+                }
+                if !nowait {
+                    write_method(
+                        state,
+                        AmqpMethod::BasicCancelOk(BasicCancelOkArgs { consumer_tag }),
+                    );
+                }
+            }
+            AmqpMethod::BasicGet(BasicGetArgs { queue, no_ack, .. }) => {
+                let queue_actor = state.broker.read().unwrap().queue_actor(&queue);
+                if let Some(qa) = queue_actor {
+                    let _ = qa.send_message(QueueMessage::Get { reply: myself.clone(), no_ack });
+                } else {
+                    write_method(
+                        state,
+                        AmqpMethod::BasicGetEmpty(BasicGetEmptyArgs { cluster_id: String::new() }),
+                    );
+                }
+            }
+            AmqpMethod::BasicAck(BasicAckArgs { delivery_tag, multiple }) => {
+                if multiple {
+                    let to_ack: Vec<u64> = state
+                        .unacked
+                        .keys()
+                        .filter(|&&t| t <= delivery_tag)
+                        .copied()
+                        .collect();
+                    for t in to_ack {
+                        if let Some((q, msg_id)) = state.unacked.remove(&t) {
+                            let _ = q.send_message(QueueMessage::Ack(msg_id));
+                        }
+                    }
+                } else if let Some((q, msg_id)) = state.unacked.remove(&delivery_tag) {
+                    let _ = q.send_message(QueueMessage::Ack(msg_id));
+                }
+            }
+            other => {
+                debug!(method = ?other, "channel method not implemented in P2");
+            }
+        }
+    }
+}
 
 impl Actor for Channel {
     type Msg = ChannelMessage;
@@ -46,6 +260,11 @@ impl Actor for Channel {
         Ok(ChannelState {
             channel: args.channel,
             writer: args.writer,
+            broker: args.broker,
+            assembler: ContentAssembler::default(),
+            next_delivery_tag: 0,
+            unacked: HashMap::new(),
+            consumers: HashMap::new(),
         })
     }
 
@@ -56,34 +275,52 @@ impl Actor for Channel {
         state: &mut Self::State,
     ) -> Result<(), ActorProcessingErr> {
         match msg {
-            ChannelMessage::MethodFrame(AmqpMethod::ChannelOpen(_)) => {
-                debug!(channel = state.channel, "channel.open");
-                let _ = state.writer.send_message(WriterMessage::WriteFrame(Frame::Method {
-                    channel: state.channel,
-                    method: AmqpMethod::ChannelOpenOk(ChannelOpenOkArgs {
-                        channel_id: Vec::new(),
-                    }),
-                }));
+            ChannelMessage::MethodFrame(method) => {
+                self.on_method(method, myself.clone(), state).await;
             }
-            ChannelMessage::MethodFrame(AmqpMethod::ChannelClose(args)) => {
-                info!(
-                    channel = state.channel,
-                    reply_code = args.reply_code,
-                    %args.reply_text,
-                    "channel.close requested by client"
-                );
-                let _ = state.writer.send_message(WriterMessage::WriteFrame(Frame::Method {
-                    channel: state.channel,
-                    method: AmqpMethod::ChannelCloseOk,
-                }));
-                myself.stop(None);
+            ChannelMessage::ContentHeader { body_size, properties } => {
+                if let Some(a) = state.assembler.on_header(properties, body_size) {
+                    route_and_publish(state, a.exchange, a.routing_key, a.message);
+                }
             }
-            ChannelMessage::MethodFrame(other) => {
-                debug!(
-                    channel = state.channel,
-                    method = ?other,
-                    "channel method not implemented in P1"
-                );
+            ChannelMessage::ContentBody(chunk) => {
+                if let Some(a) = state.assembler.on_body(&chunk) {
+                    route_and_publish(state, a.exchange, a.routing_key, a.message);
+                }
+            }
+            ChannelMessage::Deliver {
+                consumer_tag,
+                msg_id,
+                queue,
+                exchange,
+                routing_key,
+                message,
+            } => {
+                let tag = next_tag(state);
+                state.unacked.insert(tag, (queue, msg_id));
+                write_deliver(state, consumer_tag, tag, exchange, routing_key, &message);
+            }
+            ChannelMessage::GetResponse(gr) => {
+                if let Some(got) = gr.result {
+                    let tag = next_tag(state);
+                    state.unacked.insert(tag, (gr.queue.clone(), got.msg_id));
+                    let _ = state.writer.send_message(WriterMessage::WriteFrame(Frame::Method {
+                        channel: state.channel,
+                        method: AmqpMethod::BasicGetOk(BasicGetOkArgs {
+                            delivery_tag: tag,
+                            redelivered: false,
+                            exchange: got.exchange.clone(),
+                            routing_key: got.routing_key.clone(),
+                            message_count: got.message_count,
+                        }),
+                    }));
+                    write_content(state, &got.message);
+                } else {
+                    write_method(
+                        state,
+                        AmqpMethod::BasicGetEmpty(BasicGetEmptyArgs { cluster_id: String::new() }),
+                    );
+                }
             }
             ChannelMessage::Close => {
                 myself.stop(None);
@@ -91,4 +328,98 @@ impl Actor for Channel {
         }
         Ok(())
     }
+}
+
+// ---- state helpers (take &mut ChannelState; pure over state) ----
+
+fn route_and_publish(
+    state: &mut ChannelState,
+    exchange: String,
+    routing_key: String,
+    message: amqp_codec::ContentMessage,
+) {
+    let actors = {
+        let broker = state.broker.read().unwrap();
+        broker.route_actors(&exchange, &routing_key)
+    };
+    for q in actors {
+        let _ = q.send_message(QueueMessage::Publish {
+            exchange: exchange.clone(),
+            routing_key: routing_key.clone(),
+            message: message.clone(),
+        });
+    }
+}
+
+fn next_tag(state: &mut ChannelState) -> u64 {
+    state.next_delivery_tag += 1;
+    state.next_delivery_tag
+}
+
+fn write_method(state: &mut ChannelState, method: AmqpMethod) {
+    let _ = state.writer.send_message(WriterMessage::WriteFrame(Frame::Method {
+        channel: state.channel,
+        method,
+    }));
+}
+
+fn write_deliver(
+    state: &mut ChannelState,
+    consumer_tag: String,
+    delivery_tag: u64,
+    exchange: String,
+    routing_key: String,
+    message: &amqp_codec::ContentMessage,
+) {
+    let _ = state.writer.send_message(WriterMessage::WriteFrame(Frame::Method {
+        channel: state.channel,
+        method: AmqpMethod::BasicDeliver(BasicDeliverArgs {
+            consumer_tag,
+            delivery_tag,
+            redelivered: false,
+            exchange,
+            routing_key,
+        }),
+    }));
+    write_content(state, message);
+}
+
+fn write_content(state: &mut ChannelState, message: &amqp_codec::ContentMessage) {
+    let _ = state
+        .writer
+        .send_message(WriterMessage::WriteFrame(Frame::Header {
+            channel: state.channel,
+            body_size: message.body.len() as u64,
+            properties: message.properties.clone(),
+        }));
+    let _ = state
+        .writer
+        .send_message(WriterMessage::WriteFrame(Frame::Body {
+            channel: state.channel,
+            data: message.body.clone(),
+        }));
+}
+
+fn parse_exchange_type(s: &str) -> Option<ExchangeType> {
+    match s {
+        "direct" => Some(ExchangeType::Direct),
+        "fanout" => Some(ExchangeType::Fanout),
+        "topic" => Some(ExchangeType::Topic),
+        "headers" => Some(ExchangeType::Headers),
+        _ => None,
+    }
+}
+
+fn gen_queue_name() -> String {
+    format!(
+        "amq.gen.{}",
+        GENERATED_QUEUE_SEQ.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
+fn gen_consumer_tag() -> String {
+    format!(
+        "amq.ctag.{}",
+        CONSUMER_TAG_SEQ.fetch_add(1, Ordering::Relaxed)
+    )
 }
