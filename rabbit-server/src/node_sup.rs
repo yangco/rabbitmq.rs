@@ -79,6 +79,12 @@ async fn run_accept_loop(bind: String) {
             return;
         }
     };
+    serve_listener(listener).await;
+}
+
+/// Accept connections on an existing listener. Exposed so tests can bind a
+/// listener on an ephemeral port and drive the real broker against it.
+pub async fn serve_listener(listener: TcpListener) {
     let mut conn_id: u64 = 0;
     loop {
         match listener.accept().await {
