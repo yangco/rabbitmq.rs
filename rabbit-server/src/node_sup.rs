@@ -40,12 +40,13 @@ impl Actor for NodeSup {
 
     async fn pre_start(
         &self,
-        _myself: ActorRef<Self::Msg>,
+        myself: ActorRef<Self::Msg>,
         args: NodeSupArgs,
     ) -> Result<Self::State, ActorProcessingErr> {
         let bind = args.bind;
+        let sup = myself.clone();
         tokio::spawn(async move {
-            run_accept_loop(bind).await;
+            run_accept_loop(sup, bind).await;
         });
         Ok(())
     }
@@ -68,14 +69,17 @@ impl Actor for NodeSup {
 
 /// Bind `bind` and accept connections forever, spawning reader+writer per conn.
 /// 对位: ranch acceptor loop + rabbit_connection_sup per connection.
-async fn run_accept_loop(bind: String) {
+async fn run_accept_loop(sup: ActorRef<NodeSupMessage>, bind: String) {
     let listener = match TcpListener::bind(&bind).await {
         Ok(l) => {
             info!(%bind, "rabbitmq.rs listening");
             l
         }
         Err(e) => {
+            // A failed bind is fatal — stop the supervisor so `main` exits
+            // instead of leaving a deaf process running.
             error!(%bind, error = ?e, "failed to bind listener");
+            let _ = sup.send_message(NodeSupMessage::Shutdown);
             return;
         }
     };

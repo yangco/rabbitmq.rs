@@ -109,7 +109,7 @@ impl Actor for ConnectionReader {
     ) -> Result<(), ActorProcessingErr> {
         match msg {
             ReaderMessage::ProtocolHeader(hdr) => {
-                self.on_header(hdr, state).await?;
+                self.on_header(myself, hdr, state).await?;
             }
             ReaderMessage::InboundFrame(frame) => {
                 // Any traffic resets the heartbeat receive watchdog.
@@ -119,16 +119,7 @@ impl Actor for ConnectionReader {
                 self.on_frame(myself, frame, state).await?;
             }
             ReaderMessage::ConnectionClosed | ReaderMessage::HeartbeatTimeout => {
-                // Tear the connection down: stop channels, abort heartbeats,
-                // stop writer, then self.
-                for (_, ch) in state.channels.drain() {
-                    let _ = ch.send_message(ChannelMessage::Close);
-                }
-                for h in state.heartbeat_tasks.drain(..) {
-                    h.abort();
-                }
-                let _ = state.writer.send_message(WriterMessage::Close);
-                myself.stop(None);
+                begin_close(&myself, state);
             }
         }
         Ok(())
@@ -138,6 +129,7 @@ impl Actor for ConnectionReader {
 impl ConnectionReader {
     async fn on_header(
         &self,
+        myself: ActorRef<ReaderMessage>,
         hdr: [u8; 8],
         state: &mut ReaderState,
     ) -> Result<(), ActorProcessingErr> {
@@ -147,7 +139,6 @@ impl ConnectionReader {
         }
         if hdr != AMQP_PROTOCOL_HEADER {
             // RabbitMQ replies with its own header then closes on bad version.
-            // For P1 just close.
             send_close_with_method(
                 &state.writer,
                 501,
@@ -156,7 +147,7 @@ impl ConnectionReader {
                 0,
             )
             .await;
-            state.conn_state = ConnectionState::Closing;
+            begin_close(&myself, state);
             return Ok(());
         }
         // Send Connection.Start on channel 0. 对位 rabbit_reader.erl:1202.
@@ -242,19 +233,21 @@ impl ConnectionReader {
                             11,
                         )
                         .await;
-                        state.conn_state = ConnectionState::Closing;
+                        begin_close(&myself, state);
                     }
                     Err(e) => {
-                        warn!(error = ?e, "authentication error");
+                        // A malformed PLAIN response is a protocol error, not
+                        // a credential refusal — reply 501 (FRAMEWORK_ERROR).
+                        warn!(error = ?e, "authentication protocol error");
                         send_close_with_method(
                             &state.writer,
-                            403,
-                            "ACCESS_REFUSED - authentication failed",
+                            501,
+                            "FRAMEWORK_ERROR - malformed PLAIN response",
                             10,
                             11,
                         )
                         .await;
-                        state.conn_state = ConnectionState::Closing;
+                        begin_close(&myself, state);
                     }
                 }
                 Ok(())
@@ -265,15 +258,18 @@ impl ConnectionReader {
                         state.frame_max = fm;
                         state.channel_max = cm;
                         state.heartbeat = hb;
-                        // Heartbeat sender/watchdog starts in T5 once Running.
                         state.conn_state = ConnectionState::Opening;
+                        // Start the heartbeater as soon as TuneOk is accepted,
+                        // 对位 rabbit_reader.erl:1308 (started in the tune_ok
+                        // handler, before connection.open).
+                        start_heartbeat(myself, state);
                         info!(frame_max = fm, channel_max = cm, heartbeat = hb, "tune negotiated");
                     }
                     Err(e) => {
                         warn!(error = ?e, "tune negotiation failed");
                         send_close_with_method(&state.writer, 530, "NOT_ALLOWED - bad tune", 10, 31)
                             .await;
-                        state.conn_state = ConnectionState::Closing;
+                        begin_close(&myself, state);
                     }
                 }
                 Ok(())
@@ -289,8 +285,6 @@ impl ConnectionReader {
                 };
                 send(&state.writer, open_ok).await;
                 state.conn_state = ConnectionState::Running;
-                // Start heartbeat sender + receive watchdog if negotiated.
-                start_heartbeat(myself, state);
                 info!(heartbeat = state.heartbeat, "connection Running");
                 Ok(())
             }
@@ -300,8 +294,7 @@ impl ConnectionReader {
                     channel: 0,
                     method: AmqpMethod::ConnectionCloseOk,
                 }));
-                let _ = state.writer.send_message(WriterMessage::Close);
-                state.conn_state = ConnectionState::Closing;
+                begin_close(&myself, state);
                 Ok(())
             }
             (_, other) => {
@@ -350,6 +343,23 @@ impl ConnectionReader {
 
 async fn send(writer: &ActorRef<WriterMessage>, frame: Frame) {
     let _ = writer.send_message(WriterMessage::WriteFrame(frame));
+}
+
+/// Tear the connection down from the server side: stop channels, abort the
+/// heartbeat sender + watchdog, stop the writer, then stop the reader itself.
+/// Called from every close path (peer EOF, heartbeat timeout, bad header,
+/// auth/tune failure, client-initiated Connection.Close) so no resources leak
+/// regardless of who initiates the close. 对位: rabbit_reader teardown/cleanup.
+fn begin_close(myself: &ActorRef<ReaderMessage>, state: &mut ReaderState) {
+    for (_, ch) in state.channels.drain() {
+        let _ = ch.send_message(ChannelMessage::Close);
+    }
+    for h in state.heartbeat_tasks.drain(..) {
+        h.abort();
+    }
+    let _ = state.writer.send_message(WriterMessage::Close);
+    state.conn_state = ConnectionState::Closing;
+    myself.stop(None);
 }
 
 /// Start the heartbeat sender + receive watchdog for a Running connection.
