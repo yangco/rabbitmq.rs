@@ -45,9 +45,8 @@ impl AmqpClient {
     /// Read one complete frame from the socket (buffering as needed).
     async fn recv_frame(&mut self) -> Frame {
         loop {
-            let mut tmp = [0u8; 4096];
-            let n = self.sock.read(&mut tmp).await.expect("connection closed");
-            self.rbuf.extend_from_slice(&tmp[..n]);
+            // Decode any frame already buffered before reading more, so a
+            // TCP-coalesced burst of frames doesn't deadlock the next recv.
             let mut cursor = &self.rbuf[..];
             match Frame::decode(&mut cursor, u32::MAX) {
                 Ok(frame) => {
@@ -55,9 +54,12 @@ impl AmqpClient {
                     self.rbuf.drain(..consumed);
                     return frame;
                 }
-                Err(amqp_codec::error::DecodeError::UnexpectedEof) => continue,
+                Err(amqp_codec::error::DecodeError::UnexpectedEof) => {}
                 Err(e) => panic!("decode error: {e:?}"),
             }
+            let mut tmp = [0u8; 4096];
+            let n = self.sock.read(&mut tmp).await.expect("connection closed");
+            self.rbuf.extend_from_slice(&tmp[..n]);
         }
     }
 }
