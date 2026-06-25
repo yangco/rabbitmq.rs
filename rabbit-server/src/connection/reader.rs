@@ -11,14 +11,15 @@ use std::collections::HashMap;
 use amqp_codec::error::DecodeError;
 use amqp_codec::frame::Frame;
 use amqp_codec::generated::{
-    AmqpMethod, ChannelOpenArgs, ChannelOpenOkArgs, ConnectionCloseArgs, ConnectionOpenOkArgs,
-    ConnectionStartArgs, ConnectionTuneArgs,
+    AmqpMethod, ConnectionCloseArgs, ConnectionOpenOkArgs, ConnectionStartArgs, ConnectionTuneArgs,
 };
 use rabbitmq_common::AMQP_PROTOCOL_HEADER;
 use ractor::{Actor, ActorProcessingErr, ActorRef};
 use tokio::io::AsyncReadExt;
 use tokio::net::tcp::OwnedReadHalf;
 use tracing::{debug, info, warn};
+
+use crate::channel::{Channel, ChannelArgs, ChannelMessage};
 
 use super::auth::{authenticate, AuthError};
 use super::writer::WriterMessage;
@@ -57,9 +58,8 @@ pub struct ReaderState {
     frame_max: u32,
     channel_max: u16,
     heartbeat: u16,
-    /// Channel number -> channel actor (introduced in T4).
-    #[allow(dead_code)]
-    channels: HashMap<u16, ()>,
+    /// Channel number -> channel actor.
+    channels: HashMap<u16, ActorRef<ChannelMessage>>,
 }
 
 /// Connection reader actor. 对位: rabbit_reader process.
@@ -105,7 +105,10 @@ impl Actor for ConnectionReader {
                 self.on_frame(frame, state).await?;
             }
             ReaderMessage::ConnectionClosed => {
-                // Tear the connection down: stop writer, then self.
+                // Tear the connection down: stop channels, then writer, then self.
+                for (_, ch) in state.channels.drain() {
+                    let _ = ch.send_message(ChannelMessage::Close);
+                }
                 let _ = state.writer.send_message(WriterMessage::Close);
                 myself.stop(None);
             }
@@ -287,36 +290,39 @@ impl ConnectionReader {
         }
     }
 
-    /// Handle a per-channel method frame in Running state.
-    /// P1: Channel.Open → Channel.OpenOk inline. The Channel actor lands in T4.
+    /// Handle a per-channel method frame in Running state by forwarding it to
+    /// the channel's actor, spawning one on first use. 对位: rabbit_reader
+    /// dispatching method frames to rabbit_channel processes.
     async fn on_channel_method(
         &self,
         channel: u16,
         method: AmqpMethod,
         state: &mut ReaderState,
     ) -> Result<(), ActorProcessingErr> {
-        let _ = &state.channels; // reserved for T4 channel-actor map
-        match method {
-            AmqpMethod::ChannelOpen(ChannelOpenArgs { .. }) => {
-                debug!(channel, "channel.open");
-                let ok = Frame::Method {
-                    channel,
-                    method: AmqpMethod::ChannelOpenOk(ChannelOpenOkArgs {
-                        channel_id: Vec::new(),
-                    }),
-                };
-                send(&state.writer, ok).await;
-            }
-            AmqpMethod::ChannelClose(_) => {
-                let _ = state.writer.send_message(WriterMessage::WriteFrame(Frame::Method {
-                    channel,
-                    method: amqp_codec::generated::AmqpMethod::ChannelCloseOk,
-                }));
-            }
-            other => {
-                warn!(channel, method = ?other, "channel method not implemented in P1");
-            }
+        if channel > state.channel_max {
+            warn!(
+                channel,
+                max = state.channel_max,
+                "channel number exceeds negotiated maximum"
+            );
+            return Ok(());
         }
+        let ch_ref = if let Some(r) = state.channels.get(&channel) {
+            r.clone()
+        } else {
+            let (r, _handle) = Actor::spawn(
+                None,
+                Channel,
+                ChannelArgs {
+                    channel,
+                    writer: state.writer.clone(),
+                },
+            )
+            .await?;
+            state.channels.insert(channel, r.clone());
+            r
+        };
+        let _ = ch_ref.send_message(ChannelMessage::MethodFrame(method));
         Ok(())
     }
 }
@@ -413,7 +419,9 @@ fn try_decode(buf: &[u8]) -> Result<Option<(Frame, usize)>, DecodeError> {
 mod tests {
     use super::*;
     use super::super::writer::ConnectionWriter;
-    use amqp_codec::generated::{ConnectionOpenArgs, ConnectionStartOkArgs, ConnectionTuneOkArgs};
+    use amqp_codec::generated::{
+        ChannelOpenArgs, ConnectionOpenArgs, ConnectionStartOkArgs, ConnectionTuneOkArgs,
+    };
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
 
