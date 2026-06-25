@@ -4,6 +4,7 @@
 //! 构造逻辑 (version_negotiation, start_091_connection, validate_negotiated).
 
 pub mod auth;
+pub mod reader;
 pub mod writer;
 
 use amqp_codec::domain::{FieldValue, FieldTable};

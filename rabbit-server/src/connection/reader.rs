@@ -1,0 +1,572 @@
+//! Connection reader actor + AMQP 0-9-1 handshake state machine.
+//!
+//! 对位: deps/rabbit/src/rabbit_reader.erl (0-9-1 path). Owns the TCP read half;
+//! a spawned read-loop task reads the protocol header then frames, feeding them
+//! back to this actor as messages. The actor's `handle` runs the handshake
+//! state machine (WaitingHeader → Starting → Securing → Tuning → Opening →
+//! Running) and dispatches per-channel method frames.
+
+use std::collections::HashMap;
+
+use amqp_codec::error::DecodeError;
+use amqp_codec::frame::Frame;
+use amqp_codec::generated::{
+    AmqpMethod, ChannelOpenArgs, ChannelOpenOkArgs, ConnectionCloseArgs, ConnectionOpenOkArgs,
+    ConnectionStartArgs, ConnectionTuneArgs,
+};
+use rabbitmq_common::AMQP_PROTOCOL_HEADER;
+use ractor::{Actor, ActorProcessingErr, ActorRef};
+use tokio::io::AsyncReadExt;
+use tokio::net::tcp::OwnedReadHalf;
+use tracing::{debug, info, warn};
+
+use super::auth::{authenticate, AuthError};
+use super::writer::WriterMessage;
+use super::{
+    build_server_properties, negotiate_tune, ConnectionState, FRAME_MIN_SIZE, TUNE_CHANNEL_MAX,
+    TUNE_FRAME_MAX, TUNE_HEARTBEAT,
+};
+
+/// Decode cap used by the read loop. Bounds memory regardless of negotiation;
+/// clients never legitimately exceed the server's proposed maximum.
+const READ_FRAME_MAX: u32 = TUNE_FRAME_MAX;
+
+/// Messages received by the reader (from its read-loop task).
+pub enum ReaderMessage {
+    /// The 8-byte AMQP protocol header sent by the client.
+    ProtocolHeader([u8; 8]),
+    /// A fully-decoded AMQP frame.
+    InboundFrame(Frame),
+    /// The read half reached EOF or a fatal read error.
+    ConnectionClosed,
+}
+
+/// Inputs to start a connection reader: the read half + the writer's actor ref.
+pub struct ReaderArgs {
+    pub read_half: OwnedReadHalf,
+    pub writer: ActorRef<WriterMessage>,
+}
+
+/// Per-connection mutable state.
+pub struct ReaderState {
+    writer: ActorRef<WriterMessage>,
+    conn_state: ConnectionState,
+    /// Authenticated username, set after StartOk.
+    username: Option<String>,
+    /// Negotiated values, set after TuneOk.
+    frame_max: u32,
+    channel_max: u16,
+    heartbeat: u16,
+    /// Channel number -> channel actor (introduced in T4).
+    #[allow(dead_code)]
+    channels: HashMap<u16, ()>,
+}
+
+/// Connection reader actor. 对位: rabbit_reader process.
+pub struct ConnectionReader;
+
+impl Actor for ConnectionReader {
+    type Msg = ReaderMessage;
+    type State = ReaderState;
+    type Arguments = ReaderArgs;
+
+    async fn pre_start(
+        &self,
+        myself: ActorRef<Self::Msg>,
+        args: ReaderArgs,
+    ) -> Result<Self::State, ActorProcessingErr> {
+        // Spawn the read loop. It owns the read half and feeds messages back.
+        let read_ref = myself.clone();
+        tokio::spawn(async move {
+            run_read_loop(args.read_half, read_ref).await;
+        });
+        Ok(ReaderState {
+            writer: args.writer,
+            conn_state: ConnectionState::WaitingHeader,
+            username: None,
+            frame_max: FRAME_MIN_SIZE,
+            channel_max: 0,
+            heartbeat: 0,
+            channels: HashMap::new(),
+        })
+    }
+
+    async fn handle(
+        &self,
+        myself: ActorRef<Self::Msg>,
+        msg: Self::Msg,
+        state: &mut Self::State,
+    ) -> Result<(), ActorProcessingErr> {
+        match msg {
+            ReaderMessage::ProtocolHeader(hdr) => {
+                self.on_header(hdr, state).await?;
+            }
+            ReaderMessage::InboundFrame(frame) => {
+                self.on_frame(frame, state).await?;
+            }
+            ReaderMessage::ConnectionClosed => {
+                // Tear the connection down: stop writer, then self.
+                let _ = state.writer.send_message(WriterMessage::Close);
+                myself.stop(None);
+            }
+        }
+        Ok(())
+    }
+}
+
+impl ConnectionReader {
+    async fn on_header(
+        &self,
+        hdr: [u8; 8],
+        state: &mut ReaderState,
+    ) -> Result<(), ActorProcessingErr> {
+        if state.conn_state != ConnectionState::WaitingHeader {
+            warn!("unexpected protocol header in state {:?}", state.conn_state);
+            return Ok(());
+        }
+        if hdr != AMQP_PROTOCOL_HEADER {
+            // RabbitMQ replies with its own header then closes on bad version.
+            // For P1 just close.
+            send_close_with_method(
+                &state.writer,
+                501,
+                "FRAMEWORK_ERROR - bad protocol header",
+                0,
+                0,
+            )
+            .await;
+            state.conn_state = ConnectionState::Closing;
+            return Ok(());
+        }
+        // Send Connection.Start on channel 0. 对位 rabbit_reader.erl:1202.
+        let start = Frame::Method {
+            channel: 0,
+            method: AmqpMethod::ConnectionStart(ConnectionStartArgs {
+                version_major: 0,
+                version_minor: 9,
+                server_properties: build_server_properties(),
+                mechanisms: b"PLAIN".to_vec(),
+                locales: b"en_US".to_vec(),
+            }),
+        };
+        send(&state.writer, start).await;
+        state.conn_state = ConnectionState::Starting;
+        info!("sent Connection.Start");
+        Ok(())
+    }
+
+    async fn on_frame(
+        &self,
+        frame: Frame,
+        state: &mut ReaderState,
+    ) -> Result<(), ActorProcessingErr> {
+        match frame {
+            Frame::Method { channel: 0, method } => self.on_channel0(method, state).await,
+            Frame::Method { channel, method } => {
+                if state.conn_state == ConnectionState::Running {
+                    self.on_channel_method(channel, method, state).await
+                } else {
+                    warn!(
+                        channel,
+                        ?method,
+                        ?state.conn_state,
+                        "channel method before Running"
+                    );
+                    Ok(())
+                }
+            }
+            Frame::Heartbeat => {
+                // Heartbeat received; the receive watchdog (T5) resets on any frame.
+                debug!("heartbeat received");
+                Ok(())
+            }
+            Frame::Header { .. } | Frame::Body { .. } => {
+                // Content frames arrive in P2 with basic.publish; ignored in P1.
+                debug!("content frame ignored in P1");
+                Ok(())
+            }
+        }
+    }
+
+    async fn on_channel0(
+        &self,
+        method: AmqpMethod,
+        state: &mut ReaderState,
+    ) -> Result<(), ActorProcessingErr> {
+        match (state.conn_state, method) {
+            (ConnectionState::Starting, AmqpMethod::ConnectionStartOk(args)) => {
+                match authenticate(&args.mechanism, &args.response) {
+                    Ok(user) => {
+                        state.username = Some(user);
+                        // Send Connection.Tune. 对位 rabbit_reader.erl:1563.
+                        let tune = Frame::Method {
+                            channel: 0,
+                            method: AmqpMethod::ConnectionTune(ConnectionTuneArgs {
+                                channel_max: TUNE_CHANNEL_MAX,
+                                frame_max: TUNE_FRAME_MAX,
+                                heartbeat: TUNE_HEARTBEAT,
+                            }),
+                        };
+                        send(&state.writer, tune).await;
+                        state.conn_state = ConnectionState::Tuning;
+                        info!(user = ?state.username, "authenticated; sent Connection.Tune");
+                    }
+                    Err(AuthError::AccessRefused) => {
+                        send_close_with_method(
+                            &state.writer,
+                            403,
+                            "ACCESS_REFUSED - Login was refused",
+                            10,
+                            11,
+                        )
+                        .await;
+                        state.conn_state = ConnectionState::Closing;
+                    }
+                    Err(e) => {
+                        warn!(error = ?e, "authentication error");
+                        send_close_with_method(
+                            &state.writer,
+                            403,
+                            "ACCESS_REFUSED - authentication failed",
+                            10,
+                            11,
+                        )
+                        .await;
+                        state.conn_state = ConnectionState::Closing;
+                    }
+                }
+                Ok(())
+            }
+            (ConnectionState::Tuning, AmqpMethod::ConnectionTuneOk(args)) => {
+                match negotiate_tune(args.frame_max, args.channel_max, args.heartbeat) {
+                    Ok((fm, cm, hb)) => {
+                        state.frame_max = fm;
+                        state.channel_max = cm;
+                        state.heartbeat = hb;
+                        // Heartbeat sender/watchdog starts in T5 once Running.
+                        state.conn_state = ConnectionState::Opening;
+                        info!(frame_max = fm, channel_max = cm, heartbeat = hb, "tune negotiated");
+                    }
+                    Err(e) => {
+                        warn!(error = ?e, "tune negotiation failed");
+                        send_close_with_method(&state.writer, 530, "NOT_ALLOWED - bad tune", 10, 31)
+                            .await;
+                        state.conn_state = ConnectionState::Closing;
+                    }
+                }
+                Ok(())
+            }
+            (ConnectionState::Opening, AmqpMethod::ConnectionOpen(args)) => {
+                // P1 accepts any vhost; real vhost access control is P2.
+                info!(vhost = %args.virtual_host, "connection open");
+                let open_ok = Frame::Method {
+                    channel: 0,
+                    method: AmqpMethod::ConnectionOpenOk(ConnectionOpenOkArgs {
+                        known_hosts: String::new(),
+                    }),
+                };
+                send(&state.writer, open_ok).await;
+                state.conn_state = ConnectionState::Running;
+                info!("connection Running");
+                Ok(())
+            }
+            (ConnectionState::Running, AmqpMethod::ConnectionClose(args)) => {
+                info!(reply_code = args.reply_code, %args.reply_text, "connection close requested by client");
+                let _ = state.writer.send_message(WriterMessage::WriteFrame(Frame::Method {
+                    channel: 0,
+                    method: AmqpMethod::ConnectionCloseOk,
+                }));
+                let _ = state.writer.send_message(WriterMessage::Close);
+                state.conn_state = ConnectionState::Closing;
+                Ok(())
+            }
+            (_, other) => {
+                warn!(state = ?state.conn_state, method = ?other, "unexpected channel-0 method");
+                Ok(())
+            }
+        }
+    }
+
+    /// Handle a per-channel method frame in Running state.
+    /// P1: Channel.Open → Channel.OpenOk inline. The Channel actor lands in T4.
+    async fn on_channel_method(
+        &self,
+        channel: u16,
+        method: AmqpMethod,
+        state: &mut ReaderState,
+    ) -> Result<(), ActorProcessingErr> {
+        let _ = &state.channels; // reserved for T4 channel-actor map
+        match method {
+            AmqpMethod::ChannelOpen(ChannelOpenArgs { .. }) => {
+                debug!(channel, "channel.open");
+                let ok = Frame::Method {
+                    channel,
+                    method: AmqpMethod::ChannelOpenOk(ChannelOpenOkArgs {
+                        channel_id: Vec::new(),
+                    }),
+                };
+                send(&state.writer, ok).await;
+            }
+            AmqpMethod::ChannelClose(_) => {
+                let _ = state.writer.send_message(WriterMessage::WriteFrame(Frame::Method {
+                    channel,
+                    method: amqp_codec::generated::AmqpMethod::ChannelCloseOk,
+                }));
+            }
+            other => {
+                warn!(channel, method = ?other, "channel method not implemented in P1");
+            }
+        }
+        Ok(())
+    }
+}
+
+async fn send(writer: &ActorRef<WriterMessage>, frame: Frame) {
+    let _ = writer.send_message(WriterMessage::WriteFrame(frame));
+}
+
+/// Send a Connection.Close with `reply_code`/`reply_text` then a Close.
+async fn send_close_with_method(
+    writer: &ActorRef<WriterMessage>,
+    reply_code: u16,
+    reply_text: &str,
+    class_id: u16,
+    method_id: u16,
+) {
+    let _ = writer.send_message(WriterMessage::WriteFrame(Frame::Method {
+        channel: 0,
+        method: AmqpMethod::ConnectionClose(ConnectionCloseArgs {
+            reply_code,
+            reply_text: reply_text.to_string(),
+            class_id,
+            method_id,
+        }),
+    }));
+    let _ = writer.send_message(WriterMessage::Close);
+}
+
+/// Owns the read half: reads the protocol header then frames, feeding the
+/// reader actor. 对位: rabbit_reader.erl recvloop / mainloop.
+async fn run_read_loop(mut read_half: OwnedReadHalf, reader: ActorRef<ReaderMessage>) {
+    // Phase 1: 8-byte protocol header.
+    let mut hdr = [0u8; 8];
+    if read_half.read_exact(&mut hdr).await.is_err() {
+        let _ = reader.send_message(ReaderMessage::ConnectionClosed);
+        return;
+    }
+    if reader
+        .send_message(ReaderMessage::ProtocolHeader(hdr))
+        .is_err()
+    {
+        return;
+    }
+
+    // Phase 2: frame loop. Buffer reads and drain whole frames.
+    let mut buf: Vec<u8> = Vec::new();
+    let mut tmp = [0u8; 8192];
+    loop {
+        let n = match read_half.read(&mut tmp).await {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(_) => break,
+        };
+        buf.extend_from_slice(&tmp[..n]);
+        // Drain every complete frame currently buffered.
+        loop {
+            match try_decode(&buf) {
+                Ok(Some((frame, consumed))) => {
+                    buf.drain(..consumed);
+                    if reader
+                        .send_message(ReaderMessage::InboundFrame(frame))
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+                Ok(None) => break,          // need more bytes
+                Err(e) => {
+                    warn!(error = ?e, "frame decode error; closing connection");
+                    let _ = reader.send_message(ReaderMessage::ConnectionClosed);
+                    return;
+                }
+            }
+        }
+    }
+    let _ = reader.send_message(ReaderMessage::ConnectionClosed);
+}
+
+/// Attempt to decode one frame from `buf`. Returns `Ok(None)` if more bytes
+/// are needed, `Ok(Some((frame, consumed)))` on success.
+fn try_decode(buf: &[u8]) -> Result<Option<(Frame, usize)>, DecodeError> {
+    let mut cursor = buf;
+    match Frame::decode(&mut cursor, READ_FRAME_MAX) {
+        Ok(frame) => {
+            let consumed = buf.len() - cursor.len();
+            Ok(Some((frame, consumed)))
+        }
+        Err(DecodeError::UnexpectedEof) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use super::super::writer::ConnectionWriter;
+    use amqp_codec::generated::{ConnectionOpenArgs, ConnectionStartOkArgs, ConnectionTuneOkArgs};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+
+    /// Minimal AMQP client: send a frame and read one full frame back.
+    struct Client {
+        sock: TcpStream,
+        rbuf: Vec<u8>,
+    }
+    impl Client {
+        async fn send(&mut self, frame: &Frame) {
+            let mut buf = Vec::new();
+            frame.encode(&mut buf);
+            self.sock.write_all(&buf).await.unwrap();
+        }
+        async fn recv(&mut self) -> Frame {
+            loop {
+                let mut tmp = [0u8; 4096];
+                let n = self.sock.read(&mut tmp).await.unwrap();
+                assert!(n > 0, "client: connection closed before a frame arrived");
+                self.rbuf.extend_from_slice(&tmp[..n]);
+                if let Ok(Some((frame, consumed))) = try_decode(&self.rbuf) {
+                    self.rbuf.drain(..consumed);
+                    return frame;
+                }
+            }
+        }
+    }
+
+    fn plain_response(user: &str, pass: &str) -> Vec<u8> {
+        let mut v = vec![0u8];
+        v.extend_from_slice(user.as_bytes());
+        v.push(0);
+        v.extend_from_slice(pass.as_bytes());
+        v
+    }
+
+    async fn spawn_reader() -> Client {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client_sock = TcpStream::connect(addr).await.unwrap();
+        let (server_sock, _) = listener.accept().await.unwrap();
+        let (read_half, write_half) = server_sock.into_split();
+
+        let (writer_ref, _writer_handle) =
+            Actor::spawn(None, ConnectionWriter, write_half).await.unwrap();
+        let (_reader_ref, _reader_handle) = Actor::spawn(
+            None,
+            ConnectionReader,
+            ReaderArgs {
+                read_half,
+                writer: writer_ref,
+            },
+        )
+        .await
+        .unwrap();
+
+        Client {
+            sock: client_sock,
+            rbuf: Vec::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn handshake_completes_to_running() {
+        let mut c = spawn_reader().await;
+
+        // 1. Client sends the 8-byte protocol header.
+        c.sock.write_all(&AMQP_PROTOCOL_HEADER).await.unwrap();
+
+        // 2. Expect Connection.Start.
+        let start = c.recv().await;
+        let (vmaj, vmin, mechs, locales) = match start {
+            Frame::Method {
+                method: AmqpMethod::ConnectionStart(a),
+                ..
+            } => (a.version_major, a.version_minor, a.mechanisms.clone(), a.locales.clone()),
+            _ => panic!("expected Connection.Start, got {:?}", start),
+        };
+        assert_eq!(vmaj, 0);
+        assert_eq!(vmin, 9);
+        assert_eq!(mechs, b"PLAIN".to_vec());
+        assert_eq!(locales, b"en_US".to_vec());
+
+        // 3. Send StartOk with PLAIN guest/guest.
+        c.send(&Frame::Method {
+            channel: 0,
+            method: AmqpMethod::ConnectionStartOk(ConnectionStartOkArgs {
+                client_properties: Default::default(),
+                mechanism: "PLAIN".into(),
+                response: plain_response("guest", "guest"),
+                locale: "en_US".into(),
+            }),
+        })
+        .await;
+
+        // 4. Expect Connection.Tune.
+        let tune = c.recv().await;
+        let (cm, fm, hb) = match tune {
+            Frame::Method {
+                method: AmqpMethod::ConnectionTune(a),
+                ..
+            } => (a.channel_max, a.frame_max, a.heartbeat),
+            _ => panic!("expected Connection.Tune, got {:?}", tune),
+        };
+        assert_eq!(fm, TUNE_FRAME_MAX);
+        assert_eq!(cm, TUNE_CHANNEL_MAX);
+        assert_eq!(hb, TUNE_HEARTBEAT);
+
+        // 5. Send TuneOk (heartbeat 0 to keep the test simple).
+        c.send(&Frame::Method {
+            channel: 0,
+            method: AmqpMethod::ConnectionTuneOk(ConnectionTuneOkArgs {
+                channel_max: TUNE_CHANNEL_MAX,
+                frame_max: TUNE_FRAME_MAX,
+                heartbeat: 0,
+            }),
+        })
+        .await;
+
+        // 6. Send Connection.Open, expect OpenOk → connection is Running.
+        c.send(&Frame::Method {
+            channel: 0,
+            method: AmqpMethod::ConnectionOpen(ConnectionOpenArgs {
+                virtual_host: "/".into(),
+                capabilities: String::new(),
+                insist: false,
+            }),
+        })
+        .await;
+        let open_ok = c.recv().await;
+        assert!(matches!(
+            open_ok,
+            Frame::Method {
+                method: AmqpMethod::ConnectionOpenOk(_),
+                ..
+            }
+        ));
+
+        // 7. Channel.Open → Channel.OpenOk.
+        c.send(&Frame::Method {
+            channel: 1,
+            method: AmqpMethod::ChannelOpen(ChannelOpenArgs {
+                out_of_band: String::new(),
+            }),
+        })
+        .await;
+        let ch_ok = c.recv().await;
+        assert!(matches!(
+            ch_ok,
+            Frame::Method {
+                channel: 1,
+                method: AmqpMethod::ChannelOpenOk(_),
+            }
+        ));
+    }
+}

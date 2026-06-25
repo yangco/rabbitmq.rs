@@ -351,6 +351,7 @@ name = "rabbit-server"
 version = "0.1.0"
 dependencies = [
  "amqp-codec",
+ "bytes",
  "rabbit-core",
  "rabbit-queue-classic",
  "rabbitmq-common",
