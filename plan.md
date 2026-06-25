@@ -84,15 +84,19 @@ RabbitNodeSup
 ### P1 — 连接握手与通道
 **目标**：真实 pika 能完成握手并打开 channel。
 
-- [ ] P1.1 `rabbit-server`：`ractor` 顶层监督树（RabbitNodeSup → ListenerSup/ConnectionSup/QueueSup）
-- [ ] P1.2 TCP 监听器（tokio listener）→ 为每个连接启动 ConnectionSup
-- [ ] P1.3 `ConnectionReader`：连接握手状态机（protocol header → Connection.Start/Tune/Open）
-- [ ] P1.4 `ConnectionWriter`：帧序列化与写出队列
-- [ ] P1.5 channel 生命周期：Channel.Open/OpenOk、关闭
-- [ ] P1.6 心跳处理
-- [ ] P1.7 集成测试：pika 连接 → 开 channel → 关闭
+- [x] P1.1 `rabbit-server`：`ractor` 顶层监督树（NodeSup → accept loop / per-connection reader+writer）
+- [x] P1.2 TCP 监听器（tokio listener）→ 为每个连接 spawn reader+writer actor
+- [x] P1.3 `ConnectionReader`：连接握手状态机（protocol header → Start/StartOk(auth) → Tune → TuneOk → Open → OpenOk → Running）
+- [x] P1.4 `ConnectionWriter`：帧序列化与写出（单 actor 序列化写半部）
+- [x] P1.5 channel 生命周期：Channel actor，Open→OpenOk、Close→CloseOk
+- [x] P1.6 心跳处理：sender（间隔发送）+ 接收看门狗（2×间隔，每入站帧重置）
+- [x] P1.7 集成测试：3 个确定性 Rust 集成用例（握手+开/关通道+连接关闭、错误凭证 403、空闲保持）+ pika 冒烟脚本
 
-**验收**：pika 成功连接并打开 channel 无报错。
+**验收**：pika 1.4.1 成功握手并打开 channel（PASS）；`cargo test --workspace` 39 测试全绿。
+
+**P1 已完成（2026-06-25）**。代码评审（opus 子代理）发现 1 个 Critical（服务器侧关闭路径未 teardown，泄漏 actor/读循环/看门狗）已修复；另修 I3（心跳改为 TuneOk 后启动，对位 rabbit_reader.erl:1308）、I4（畸形 PLAIN 回 501）、M5（bind 失败 NodeSup 退出）。I1（tune 协商 clamp 而非拒绝，为兼容 pika 保留，P2 加固）、M1（读循环用协商 frame_max）等留作 P2。
+
+**分层实现说明**：rabbit-server 改为 lib+bin（便于测试）。actor 划分对位 Erlang：ConnectionReader（rabbit_reader）/ConnectionWriter（rabbit_amqp_writer）/Channel（rabbit_channel）。监督用 ractor linking，P1 未实现重启策略（ractor 无内置策略，留作后续）。
 
 **对位参考**：`rabbit_amqp_reader.erl`、`rabbit_amqp_writer.erl`、`rabbit_connection_sup.erl`。
 
