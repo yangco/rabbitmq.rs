@@ -19,11 +19,16 @@ async fn main() {
 
     let bind =
         std::env::var("RABBITMQ_RS_BIND").unwrap_or_else(|_| DEFAULT_BIND.to_string());
-    info!(%bind, "starting rabbitmq.rs");
+    let data_dir = rabbit_server::storage::DataDir::from_env();
+    info!(%bind, data_dir = ?data_dir.root, "starting rabbitmq.rs");
 
-    let (sup_ref, handle) = Actor::spawn(None, NodeSup, NodeSupArgs { bind })
-        .await
-        .expect("failed to start NodeSup");
+    let (sup_ref, handle) = Actor::spawn(
+        None,
+        NodeSup,
+        NodeSupArgs { bind, data_dir },
+    )
+    .await
+    .expect("failed to start NodeSup");
 
     // Run until ctrl-c or the supervisor exits.
     tokio::select! {

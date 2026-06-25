@@ -25,9 +25,10 @@ pub enum NodeSupMessage {
     Shutdown,
 }
 
-/// Startup argument: the address to bind.
+/// Startup argument: the address to bind + the on-disk data dir.
 pub struct NodeSupArgs {
     pub bind: String,
+    pub data_dir: crate::storage::DataDir,
 }
 
 /// Top-level supervisor actor.
@@ -44,9 +45,15 @@ impl Actor for NodeSup {
         args: NodeSupArgs,
     ) -> Result<Self::State, ActorProcessingErr> {
         let bind = args.bind;
+        let data_dir = args.data_dir;
+        // Recover durable state before accepting connections.
+        let broker = crate::recovery::recover(data_dir).map_err(|e| {
+            error!(error = ?e, "recovery failed");
+            ActorProcessingErr::from(e)
+        })?;
         let sup = myself.clone();
         tokio::spawn(async move {
-            run_accept_loop(sup, bind).await;
+            run_accept_loop(sup, bind, broker).await;
         });
         Ok(())
     }
@@ -69,7 +76,7 @@ impl Actor for NodeSup {
 
 /// Bind `bind` and accept connections forever, spawning reader+writer per conn.
 /// 对位: ranch acceptor loop + rabbit_connection_sup per connection.
-async fn run_accept_loop(sup: ActorRef<NodeSupMessage>, bind: String) {
+async fn run_accept_loop(sup: ActorRef<NodeSupMessage>, bind: String, broker: crate::broker::SharedBroker) {
     let listener = match TcpListener::bind(&bind).await {
         Ok(l) => {
             info!(%bind, "rabbitmq.rs listening");
@@ -83,7 +90,7 @@ async fn run_accept_loop(sup: ActorRef<NodeSupMessage>, bind: String) {
             return;
         }
     };
-    serve_listener(listener, crate::broker::Broker::shared()).await;
+    serve_listener(listener, broker).await;
 }
 
 /// Accept connections on an existing listener. Exposed so tests can bind a
