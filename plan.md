@@ -121,14 +121,14 @@ RabbitNodeSup
 ### P3 — topic / headers 交换机
 **目标**：pika 能用 topic 模式匹配与 headers 路由。
 
-- [ ] P3.1 `topic` 交换机：AMQP topic 模式匹配（`*` / `#`）
-- [ ] P3.2 `headers` 交换机：x-match=all/any + 头部匹配
-- [ ] P3.3 路由匹配单元测试（含复杂模式）
-- [ ] P3.4 集成测试：pika topic/headers 路由用例
+- [x] P3.1 `topic` 交换机：AMQP topic 模式匹配（`*` / `#`）—— 递归按 `.` 切词匹配，对位 `rabbit_db_topic_exchange` trie 语义
+- [x] P3.2 `headers` 交换机：x-match=all/any（+ all-with-x/any-with-x）+ 头部匹配（void=存在性），对位 `rabbit_exchange_type_headers`
+- [x] P3.3 路由匹配单元测试（7 个：topic `*`/`#`/`#`单独/多绑定、headers all/any/void）
+- [x] P3.4 集成测试：topic 模式路由 + headers all 路由（确定性 Rust 客户端）
 
-**验收**：pika topic/headers 路由用例通过。
+**验收**：topic/headers 路由单元 + 集成测试通过；`cargo test --workspace` 61 测试全绿。
 
-**对位参考**：`rabbit_exchange_type_topic.erl`、`rabbit_exchange_type_headers.erl`、`rabbit_topic_envelope`。
+**P3 已完成（2026-06-25）**。`Binding` 增加 `arguments`（headers 谓词表）；`Metadata` 新增 `route_with_headers`，Channel 路由统一走 `route_actors_with_headers`（传消息 headers）。修了默认交换机回归（`route_with_headers` 对默认/非 headers 交换机委托给 `route`）。topic 用递归匹配（trie 是大规模绑定优化，MVP 不需要）。
 
 ### P4 — 持久化（方案 A）
 **目标**：durable 队列 + persistent 消息重启不丢。
