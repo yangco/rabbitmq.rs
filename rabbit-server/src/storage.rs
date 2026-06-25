@@ -21,8 +21,7 @@ pub struct DataDir {
 
 impl DataDir {
     pub fn from_env() -> Self {
-        let root = std::env::var("RUBBITMQ_RS_DATA")
-            .or_else(|_| std::env::var("RABBITMQ_RS_DATA"))
+        let root = std::env::var("RABBITMQ_RS_DATA")
             .map(PathBuf::from)
             .unwrap_or_else(|_| PathBuf::from("./data"));
         DataDir { root }
@@ -180,60 +179,75 @@ impl MetaWal {
         let mut ops = Vec::new();
         while i < buf.len() {
             let op_tag = buf[i];
-            i += 1;
-            let rest = &mut &buf[i..];
-            match op_tag {
-                OP_DECLARE_EXCHANGE => {
-                    let name = read_str(rest)?;
-                    let et = read_u8(rest).and_then(|b| exchange_type_from_byte(b).ok_or_else(truncated))?;
-                    let durable = read_u8(rest)? != 0;
-                    i = buf.len() - rest.len();
-                    ops.push(MetaOp::DeclareExchange {
-                        name,
-                        exchange_type: et,
-                        durable,
-                    });
+            let rest = &mut &buf[i + 1..];
+            let before = rest.len();
+            match parse_op(op_tag, rest) {
+                Ok(op) => {
+                    // Advance past the tag byte + the bytes the op consumed.
+                    i += 1 + (before - rest.len());
+                    ops.push(op);
                 }
-                OP_DELETE_EXCHANGE => {
-                    let name = read_str(rest)?;
-                    i = buf.len() - rest.len();
-                    ops.push(MetaOp::DeleteExchange { name });
+                Err(_) => {
+                    // A truncated trailing record (torn write mid-fsync) or an
+                    // unknown op tag: keep the valid prefix already parsed and
+                    // stop. A mid-stream corruption would also stop here; that's
+                    // an acceptable MVP tradeoff vs aborting all recovery.
+                    break;
                 }
-                OP_DECLARE_QUEUE => {
-                    let name = read_str(rest)?;
-                    let durable = read_u8(rest)? != 0;
-                    let exclusive = read_u8(rest)? != 0;
-                    let auto_delete = read_u8(rest)? != 0;
-                    i = buf.len() - rest.len();
-                    ops.push(MetaOp::DeclareQueue {
-                        name,
-                        durable,
-                        exclusive,
-                        auto_delete,
-                    });
-                }
-                OP_DELETE_QUEUE => {
-                    let name = read_str(rest)?;
-                    i = buf.len() - rest.len();
-                    ops.push(MetaOp::DeleteQueue { name });
-                }
-                OP_BIND => {
-                    let queue = read_str(rest)?;
-                    let exchange = read_str(rest)?;
-                    let routing_key = read_str(rest)?;
-                    let arguments = read_table(rest).map_err(|_| truncated())?;
-                    i = buf.len() - rest.len();
-                    ops.push(MetaOp::Bind {
-                        queue,
-                        exchange,
-                        routing_key,
-                        arguments,
-                    });
-                }
-                _ => return Err(truncated()),
             }
         }
         Ok(ops)
+    }
+}
+
+/// Parse one metadata op from `rest`. Returns Err on a short/truncated record
+/// (torn tail) or an unknown op tag.
+fn parse_op(tag: u8, rest: &mut &[u8]) -> std::io::Result<MetaOp> {
+    match tag {
+        OP_DECLARE_EXCHANGE => {
+            let name = read_str(rest)?;
+            let et = read_u8(rest)
+                .and_then(|b| exchange_type_from_byte(b).ok_or_else(truncated))?;
+            let durable = read_u8(rest)? != 0;
+            Ok(MetaOp::DeclareExchange {
+                name,
+                exchange_type: et,
+                durable,
+            })
+        }
+        OP_DELETE_EXCHANGE => {
+            let name = read_str(rest)?;
+            Ok(MetaOp::DeleteExchange { name })
+        }
+        OP_DECLARE_QUEUE => {
+            let name = read_str(rest)?;
+            let durable = read_u8(rest)? != 0;
+            let exclusive = read_u8(rest)? != 0;
+            let auto_delete = read_u8(rest)? != 0;
+            Ok(MetaOp::DeclareQueue {
+                name,
+                durable,
+                exclusive,
+                auto_delete,
+            })
+        }
+        OP_DELETE_QUEUE => {
+            let name = read_str(rest)?;
+            Ok(MetaOp::DeleteQueue { name })
+        }
+        OP_BIND => {
+            let queue = read_str(rest)?;
+            let exchange = read_str(rest)?;
+            let routing_key = read_str(rest)?;
+            let arguments = read_table(rest).map_err(|_| truncated())?;
+            Ok(MetaOp::Bind {
+                queue,
+                exchange,
+                routing_key,
+                arguments,
+            })
+        }
+        _ => Err(truncated()),
     }
 }
 

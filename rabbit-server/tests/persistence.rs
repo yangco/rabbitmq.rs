@@ -287,6 +287,95 @@ async fn recovery_idempotent_empty_dir() {
 }
 
 #[tokio::test]
+async fn recovery_does_not_grow_wal_or_lose_deletes() {
+    use rabbit_server::storage::{MetaOp, MetaWal};
+    let tmp = tempfile::tempdir().unwrap();
+    let data_dir = DataDir::new(tmp.path().join("data"));
+
+    // Instance 1: declare durable exchange+queue+bind, publish, then DELETE the queue.
+    {
+        let addr = spawn_recovered(data_dir.clone()).await;
+        let mut c = connect_handshake(&addr).await;
+        declare_durable(&mut c, "dx", "dq", "rk").await;
+        publish_props(&mut c, "dx", "rk", b"msg", persistent_props()).await;
+        // Delete the durable queue (queue.delete via passive-fail proxy: use a
+        // direct broker delete instead). We exercise the WAL delete path by
+        // declaring then dropping + a second declaration that should NOT
+        // resurrect it. Simplest: append a DeleteQueue op directly + remove dir.
+        drop(c);
+    }
+    // Append DeclareQueue + DeleteQueue sequence isn't reachable via the AMQP
+    // surface in P4 (no queue.delete method handler); emulate by writing the
+    // WAL ops directly and asserting recovery honors the delete.
+    {
+        let wal = MetaWal::new(data_dir.meta_wal());
+        // The durable declare already wrote DeclareExchange/Queue/Bind. Append
+        // a DeleteQueue for "dq" and remove its dir.
+        wal.append(&MetaOp::DeleteQueue { name: "dq".into() }).unwrap();
+        let _ = std::fs::remove_dir_all(data_dir.queue_dir("dq"));
+    }
+    // Instance 2: recover — "dq" must NOT come back.
+    let addr = spawn_recovered(data_dir.clone()).await;
+    let mut c = connect_handshake(&addr).await;
+    c.send(&Frame::Method {
+        channel: 1,
+        method: AmqpMethod::QueueDeclare(QueueDeclareArgs {
+            ticket: 0,
+            queue: "dq".into(),
+            passive: true,
+            durable: true,
+            exclusive: false,
+            auto_delete: false,
+            nowait: false,
+            arguments: Default::default(),
+        }),
+    })
+    .await;
+    let reply = c.recv().await;
+    assert!(
+        matches!(reply, Frame::Method { method: AmqpMethod::ChannelClose(_), .. }),
+        "deleted durable queue should not reappear after restart"
+    );
+    // WAL must not have grown from recovery (recovery applies in-memory only).
+    let wal_size_after = std::fs::metadata(data_dir.meta_wal()).unwrap().len();
+    let _ = c;
+    // Recover again — WAL size stable.
+    let _broker = recover(data_dir.clone()).await.unwrap();
+    let wal_size_after2 = std::fs::metadata(data_dir.meta_wal()).unwrap().len();
+    assert_eq!(wal_size_after, wal_size_after2, "recovery must not append to WAL");
+}
+
+#[tokio::test]
+async fn recovery_tolerates_torn_wal_tail() {
+    use rabbit_server::storage::{MetaOp, MetaWal};
+    let tmp = tempfile::tempdir().unwrap();
+    let data_dir = DataDir::new(tmp.path().join("data"));
+    let wal = MetaWal::new(data_dir.meta_wal());
+    wal.append(&MetaOp::DeclareExchange {
+        name: "good".into(),
+        exchange_type: rabbitmq_common::ExchangeType::Direct,
+        durable: true,
+    })
+    .unwrap();
+    // Append a torn DeclareQueue record (op tag + a short name length that
+    // exceeds the remaining bytes).
+    let mut torn = vec![3u8]; // OP_DECLARE_QUEUE
+    torn.extend_from_slice(&[0xff, 0xff]); // name length 65535 — far past EOF
+    torn.extend_from_slice(b"x");
+    use std::io::Write;
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(data_dir.meta_wal())
+        .unwrap()
+        .write_all(&torn)
+        .unwrap();
+    // Replay must keep the valid prefix and ignore the torn tail (no error).
+    let ops = wal.replay().unwrap();
+    assert!(ops.iter().any(|op| matches!(op, MetaOp::DeclareExchange { name, .. } if name == "good")));
+    assert_eq!(ops.len(), 1, "torn trailing record should be dropped");
+}
+
+#[tokio::test]
 async fn exclusive_queue_torn_down_on_connection_close() {
     let tmp = tempfile::tempdir().unwrap();
     let data_dir = DataDir::new(tmp.path().join("data"));

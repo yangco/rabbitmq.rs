@@ -42,13 +42,14 @@ pub async fn recover_into(broker: &SharedBroker, data_dir: &DataDir) -> std::io:
                 exchange_type,
                 durable,
             } => {
-                if let Err(e) = broker.write().unwrap().declare_exchange(Exchange {
+                broker.write().unwrap().apply_exchange(Exchange {
                     name,
                     exchange_type,
                     durable,
-                }) {
-                    warn!(error = ?e, "re-declare_exchange during recovery failed");
-                }
+                });
+            }
+            MetaOp::DeleteExchange { name } => {
+                broker.write().unwrap().remove_exchange(&name);
             }
             MetaOp::DeclareQueue {
                 name,
@@ -62,24 +63,20 @@ pub async fn recover_into(broker: &SharedBroker, data_dir: &DataDir) -> std::io:
                     warn!(error = ?e, queue = %name, "queue recovery failed");
                 }
             }
+            MetaOp::DeleteQueue { name } => {
+                // A durable queue that was deleted: stop it + drop its dir.
+                broker.write().unwrap().remove_queue(&name);
+            }
             MetaOp::Bind {
                 queue,
                 exchange,
                 routing_key,
                 arguments,
             } => {
-                if let Err(e) = broker
+                broker
                     .write()
                     .unwrap()
-                    .bind(&queue, &exchange, &routing_key, arguments)
-                {
-                    warn!(error = ?e, "re-bind during recovery failed");
-                }
-            }
-            MetaOp::DeleteExchange { .. } | MetaOp::DeleteQueue { .. } => {
-                // Deletions are recorded but P4 leaves directory/WAL cleanup
-                // as a follow-up; on replay they are no-ops (the entity was
-                // never re-created). See plan scope cut.
+                    .apply_bind(&queue, &exchange, &routing_key, arguments);
             }
         }
     }
@@ -122,7 +119,8 @@ async fn recover_queue(
     )
     .await
     .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, format!("spawn queue: {e}")))?;
-    if let Err(e) = broker.write().unwrap().declare_queue(
+    // Recovery registers in-memory only — do NOT re-append to the WAL.
+    broker.write().unwrap().apply_queue(
         QueueMeta {
             name: name.to_string(),
             durable,
@@ -130,9 +128,7 @@ async fn recover_queue(
             auto_delete,
         },
         queue_ref,
-    ) {
-        warn!(error = ?e, "re-declare_queue during recovery failed");
-    }
+    );
     info!(queue = %name, recovered_messages = n, "queue recovered");
     Ok(())
 }

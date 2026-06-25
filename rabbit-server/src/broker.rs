@@ -69,12 +69,13 @@ impl Broker {
         self.meta_wal.as_ref()
     }
 
-    /// Declare an exchange; if durable, persist to the WAL.
+    /// Declare an exchange (client-driven): apply in-memory + append to the WAL
+    /// if durable. Recovery uses [`Broker::apply_exchange`] (no WAL).
     pub fn declare_exchange(&mut self, exchange: Exchange) -> std::io::Result<()> {
         let durable = exchange.durable;
         let et = exchange.exchange_type;
         let name = exchange.name.clone();
-        self.meta.declare_exchange(exchange);
+        self.apply_exchange(exchange);
         if durable {
             if let Some(wal) = &self.meta_wal {
                 wal.append(&crate::storage::MetaOp::DeclareExchange {
@@ -87,8 +88,20 @@ impl Broker {
         Ok(())
     }
 
-    /// Register a queue's metadata and its live actor together. If durable,
-    /// persist a DeclareQueue op.
+    /// In-memory-only exchange declare (used by recovery replay).
+    pub fn apply_exchange(&mut self, exchange: Exchange) {
+        self.meta.declare_exchange(exchange);
+    }
+
+    /// In-memory-only exchange removal (recovery replay of DeleteExchange).
+    pub fn remove_exchange(&mut self, name: &str) {
+        self.meta.exchanges.remove(name);
+        self.meta.bindings.remove(name);
+    }
+
+    /// Register a queue's metadata and its live actor (client-driven): apply
+    /// in-memory + append DeclareQueue if durable. Recovery uses
+    /// [`Broker::apply_queue`].
     pub fn declare_queue(
         &mut self,
         meta: QueueMeta,
@@ -98,8 +111,7 @@ impl Broker {
         let durable = meta.durable;
         let exclusive = meta.exclusive;
         let auto_delete = meta.auto_delete;
-        self.meta.declare_queue(meta);
-        self.queue_actors.insert(name.clone(), actor);
+        self.apply_queue(meta, actor);
         if durable {
             if let Some(wal) = &self.meta_wal {
                 wal.append(&crate::storage::MetaOp::DeclareQueue {
@@ -113,7 +125,30 @@ impl Broker {
         Ok(())
     }
 
-    /// Bind a queue to an exchange; persisted if the exchange is durable.
+    /// In-memory-only queue register (used by recovery).
+    pub fn apply_queue(&mut self, meta: QueueMeta, actor: ActorRef<QueueMessage>) {
+        let name = meta.name.clone();
+        self.meta.declare_queue(meta);
+        self.queue_actors.insert(name, actor);
+    }
+
+    /// In-memory-only queue removal (recovery replay of DeleteQueue). Stops the
+    /// actor and drops metadata + the on-disk dir if present.
+    pub fn remove_queue(&mut self, name: &str) {
+        if let Some(actor) = self.queue_actors.remove(name) {
+            actor.stop(None);
+        }
+        self.meta.queues.remove(name);
+        for bindings in self.meta.bindings.values_mut() {
+            bindings.retain(|b| b.queue != name);
+        }
+        if let Some(d) = &self.data_dir {
+            let _ = std::fs::remove_dir_all(d.queue_dir(name));
+        }
+    }
+
+    /// Bind a queue to an exchange (client-driven): apply in-memory + append if
+    /// the exchange is durable. Recovery uses [`Broker::apply_bind`].
     pub fn bind(
         &mut self,
         queue: &str,
@@ -127,7 +162,7 @@ impl Broker {
             .get(exchange)
             .map(|e| e.durable)
             .unwrap_or(false);
-        self.meta.bind(queue, exchange, routing_key, arguments.clone());
+        self.apply_bind(queue, exchange, routing_key, arguments.clone());
         if exchange_durable {
             if let Some(wal) = &self.meta_wal {
                 wal.append(&crate::storage::MetaOp::Bind {
@@ -139,6 +174,17 @@ impl Broker {
             }
         }
         Ok(())
+    }
+
+    /// In-memory-only bind (used by recovery).
+    pub fn apply_bind(
+        &mut self,
+        queue: &str,
+        exchange: &str,
+        routing_key: &str,
+        arguments: amqp_codec::domain::FieldTable,
+    ) {
+        self.meta.bind(queue, exchange, routing_key, arguments);
     }
 
     /// Look up a queue's live actor by name.

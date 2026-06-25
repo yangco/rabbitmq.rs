@@ -12,7 +12,7 @@ Run manually:
     python tests/pika_persistence.py publish
     # (stop the broker)
     # Run 2 (consumer): restart broker on the same data dir, run `consume`.
-    cargo run -p rabbit_server
+    cargo run -p rabbit-server
     python tests/pika_persistence.py consume
 """
 import sys

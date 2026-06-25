@@ -198,15 +198,22 @@ impl SegmentStore {
     /// Returns the live store ready for further appends.
     pub fn open(dir: PathBuf) -> std::io::Result<(SegmentStore, Vec<RecoveredMessage>)> {
         std::fs::create_dir_all(&dir)?;
+        // Segments we can fully recover (those with a .idx). Tracked separately
+        // from `max_seg_any` so a torn .msg with no .idx isn't reused.
         let mut segments: Vec<u32> = Vec::new();
+        let mut max_seg_any: Option<u32> = None;
         for entry in std::fs::read_dir(&dir)? {
             let entry = entry?;
             let name = entry.file_name();
             let name = name.to_string_lossy();
             if let Some(rest) = name.strip_prefix("seg_") {
-                if let Some(num) = rest.strip_suffix(".idx") {
-                    if let Ok(n) = num.parse::<u32>() {
-                        segments.push(n);
+                let stem = rest.strip_suffix(".idx").or_else(|| rest.strip_suffix(".msg"));
+                if let Some(stem) = stem {
+                    if let Ok(n) = stem.parse::<u32>() {
+                        max_seg_any = Some(max_seg_any.map_or(n, |m| m.max(n)));
+                        if rest.ends_with(".idx") {
+                            segments.push(n);
+                        }
                     }
                 }
             }
@@ -263,9 +270,11 @@ impl SegmentStore {
             }
         }
 
-        // Resume appending in a fresh segment past the last one, so recovery +
-        // new appends never collide with a partially-acked recovered segment.
-        store.current_seg = segments.last().map(|s| s + 1).unwrap_or(0);
+        // Resume appending in a fresh segment past the highest segment number
+        // present in EITHER a .msg or .idx file, so recovery + new appends
+        // never collide with a partially-acked recovered segment or a torn
+        // .msg whose .idx was never written.
+        store.current_seg = max_seg_any.map(|m| m + 1).unwrap_or(0);
         store.seg_entries = 0;
         store.current_offset = 0;
         Ok((store, recovered))
@@ -276,24 +285,31 @@ impl SegmentStore {
 /// at `offset` in `msg_bytes`. Returns (properties, body).
 fn read_record(msg_bytes: &[u8], offset: u64) -> std::io::Result<(BasicProperties, Vec<u8>)> {
     let mut i = offset as usize;
-    if i + 4 > msg_bytes.len() {
-        return Err(truncated());
-    }
+    // Bounds-check every fixed-width read so a corrupted/truncated .msg yields
+    // an error (handled by recovery) rather than a panic.
+    let need = |i: usize, n: usize| -> std::io::Result<()> {
+        if i + n > msg_bytes.len() {
+            Err(truncated())
+        } else {
+            Ok(())
+        }
+    };
+    need(i, 4)?;
     let _len = u32::from_be_bytes(msg_bytes[i..i + 4].try_into().unwrap());
     i += 4;
-    i += 8; // skip msg_id (already known from the index)
-    let props_len = u32::from_be_bytes(
-        msg_bytes[i..i + 4].try_into().unwrap(),
-    ) as usize;
+    need(i, 8)?; // msg_id
+    i += 8;
+    need(i, 4)?;
+    let props_len = u32::from_be_bytes(msg_bytes[i..i + 4].try_into().unwrap()) as usize;
     i += 4;
+    need(i, props_len)?;
     let mut props_cursor = &msg_bytes[i..i + props_len];
-    let properties = BasicProperties::decode(&mut props_cursor)
-        .map_err(|_| truncated())?;
+    let properties = BasicProperties::decode(&mut props_cursor).map_err(|_| truncated())?;
     i += props_len;
-    let body_len = u32::from_be_bytes(
-        msg_bytes[i..i + 4].try_into().unwrap(),
-    ) as usize;
+    need(i, 4)?;
+    let body_len = u32::from_be_bytes(msg_bytes[i..i + 4].try_into().unwrap()) as usize;
     i += 4;
+    need(i, body_len)?;
     let body = msg_bytes[i..i + body_len].to_vec();
     Ok((properties, body))
 }
