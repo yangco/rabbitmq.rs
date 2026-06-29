@@ -583,6 +583,20 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f8dcc9c7d52a811697d2151c701e0d08956f92b0e24136cf4cf27b57a6a0d9bf"
 
 [[package]]
+name = "rabbit-cluster"
+version = "0.1.0"
+dependencies = [
+ "amqp-codec",
+ "rabbit-core",
+ "rabbitmq-common",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "rabbit-core"
 version = "0.1.0"
 dependencies = [
