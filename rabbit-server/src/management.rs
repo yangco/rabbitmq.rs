@@ -23,6 +23,7 @@ pub async fn serve_management(bind: &str, broker: SharedBroker) {
         .route("/api/queues", get(list_queues))
         .route("/api/bindings", get(list_bindings))
         .route("/api/definitions", get(definitions))
+        .route("/api/cluster/status", get(cluster_status_handler))
         .route("/metrics", get(metrics))
         .with_state(broker);
 
@@ -203,6 +204,39 @@ async fn definitions(State(broker): State<SharedBroker>) -> impl IntoResponse {
         queues,
         bindings,
     })
+}
+
+#[derive(Serialize)]
+struct ClusterStatusDto {
+    raft_enabled: bool,
+    node_id: Option<u64>,
+    role: String,
+    leader_id: Option<u64>,
+    voters: Vec<u64>,
+}
+
+async fn cluster_status_handler(State(broker): State<SharedBroker>) -> impl IntoResponse {
+    let raft = broker.read().unwrap().raft.clone();
+    let dto = match &raft {
+        Some(r) => {
+            let m = r.metrics().borrow().clone();
+            ClusterStatusDto {
+                raft_enabled: true,
+                node_id: Some(m.id),
+                role: format!("{:?}", m.state),
+                leader_id: m.current_leader,
+                voters: m.membership_config.membership().voter_ids().collect(),
+            }
+        }
+        None => ClusterStatusDto {
+            raft_enabled: false,
+            node_id: None,
+            role: "standalone".to_string(),
+            leader_id: None,
+            voters: vec![],
+        },
+    };
+    axum::Json(dto)
 }
 
 async fn metrics(State(broker): State<SharedBroker>) -> impl IntoResponse {

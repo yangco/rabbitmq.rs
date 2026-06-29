@@ -54,6 +54,10 @@ impl Actor for NodeSup {
             error!(error = ?e, "recovery failed");
             ActorProcessingErr::from(e)
         })?;
+        // Store Raft handle in the broker for management API access.
+        if let Some(ref raft) = raft {
+            broker.write().unwrap().raft = Some(raft.clone());
+        }
 
         // Spawn the management HTTP API alongside the AMQP listener.
         let mgmt_bind = std::env::var("RABBITMQ_RS_MGMT_BIND")

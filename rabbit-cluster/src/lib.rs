@@ -331,6 +331,76 @@ pub async fn create_single_node(node_id: NodeId, addr: String) -> Result<(Raft, 
     Ok((raft, store))
 }
 
+// ---- Cluster status + join ----
+
+/// Cluster status snapshot for the management API.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClusterStatus {
+    pub node_id: NodeId,
+    pub addr: String,
+    pub role: String,        // "Leader" / "Follower" / "Candidate" / "Learner"
+    pub leader_id: Option<NodeId>,
+    pub voters: Vec<NodeId>,
+    pub learners: Vec<NodeId>,
+    pub committed: u64,
+    pub applied: u64,
+}
+
+/// Get the cluster status from a Raft handle.
+pub async fn cluster_status(raft: &Raft, node_id: NodeId, addr: String) -> ClusterStatus {
+    let metrics = raft.metrics().borrow().clone();
+    ClusterStatus {
+        node_id,
+        addr,
+        role: format!("{:?}", metrics.state),
+        leader_id: metrics.current_leader,
+        voters: metrics.membership_config.membership().voter_ids().collect(),
+        learners: metrics.membership_config.membership().learner_ids().collect(),
+        committed: metrics.last_log_index.unwrap_or(0),
+        applied: metrics.last_applied.map(|l| l.index).unwrap_or(0),
+    }
+}
+
+/// Add a learner node to the cluster (leader-side).
+pub async fn add_learner(
+    raft: &Raft,
+    node_id: NodeId,
+    node: Node,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    raft.add_learner(node_id, node, true).await
+        .map_err(|e| format!("add_learner failed: {e:?}"))?;
+    Ok(())
+}
+
+/// Change cluster membership (promote learners to voters).
+pub async fn change_membership(
+    raft: &Raft,
+    voters: Vec<NodeId>,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    raft.change_membership(voters, false).await
+        .map_err(|e| format!("change_membership failed: {e:?}"))?;
+    Ok(())
+}
+
+// ---- Partition handling (P11-T6) ----
+
+/// Check if this node can reach a majority of the cluster. If not, the AMQP
+/// listener should pause (pause_minority strategy). 对位 rabbit_partition.
+///
+/// Returns `true` if the node should continue serving; `false` if it should
+/// pause because it can't reach a quorum.
+pub fn should_serve(metrics: &openraft::metrics::RaftMetrics<NodeId, Node>) -> bool {
+    use openraft::ServerState;
+    // A leader or follower that is part of a working quorum should serve.
+    // In openraft, if the node is in any stable state (Leader/Follower), it
+    // has quorum. If it becomes a Candidate repeatedly or its quorum set is
+    // unreachable, openraft will keep it alive but the metrics show no leader.
+    match metrics.state {
+        ServerState::Leader | ServerState::Follower | ServerState::Learner => true,
+        ServerState::Candidate | ServerState::Shutdown => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

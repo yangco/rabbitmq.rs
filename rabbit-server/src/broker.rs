@@ -27,6 +27,8 @@ pub struct Broker {
     /// On-disk durable-metadata log. `None` for purely in-memory brokers.
     meta_wal: Option<MetaWal>,
     data_dir: Option<DataDir>,
+    /// Optional Raft handle for cluster mode (P11). None = standalone.
+    pub raft: Option<rabbit_cluster::Raft>,
 }
 
 impl Default for Broker {
@@ -36,6 +38,7 @@ impl Default for Broker {
             queue_actors: HashMap::new(),
             meta_wal: None,
             data_dir: None,
+            raft: None,
         }
     }
 }
@@ -59,6 +62,7 @@ impl Broker {
             queue_actors: HashMap::new(),
             meta_wal: Some(MetaWal::new(data_dir.meta_wal())),
             data_dir: Some(data_dir),
+            raft: None,
         })))
     }
 
