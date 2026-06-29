@@ -10,6 +10,7 @@ pub mod connection;
 pub mod content;
 pub mod node_sup;
 pub mod queue;
+pub mod queue_policy;
 pub mod recovery;
 pub mod storage;
 
