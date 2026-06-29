@@ -267,9 +267,13 @@ impl Actor for Queue {
             }
             QueueMessage::CancelConsumer(tag) => {
                 state.consumers.retain(|c| c.consumer_tag != tag);
+                state.consumer_unacked.remove(&tag);
                 if state.next_consumer > state.consumers.len() {
                     state.next_consumer = 0;
                 }
+                // A cancelled consumer may free the round-robin for others, or
+                // a prefetch-saturated consumer may have been blocking delivery.
+                Self::pump(state);
                 // auto_delete: remove the queue once its last consumer leaves
                 // (only after it has had at least one consumer). 对位:
                 // rabbit_amqqueue auto_delete semantics.

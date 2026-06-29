@@ -340,6 +340,21 @@ impl Channel {
                 }
             }
             AmqpMethod::ConfirmSelect(_) => {
+                if state.confirm_mode {
+                    // 对位 rabbit_channel: confirm.select on an already-confirming
+                    // channel is a precondition failure.
+                    write_method(
+                        state,
+                        AmqpMethod::ChannelClose(amqp_codec::generated::ChannelCloseArgs {
+                            reply_code: 406,
+                            reply_text: "PRECONDITION_FAILED - confirm mode already enabled"
+                                .into(),
+                            class_id: 85,
+                            method_id: 10,
+                        }),
+                    );
+                    return;
+                }
                 // Enable publisher confirms. publish_seqno is 1-based (对位
                 // rabbit_channel publish_seqno = 1).
                 state.confirm_mode = true;
@@ -479,6 +494,10 @@ impl Actor for Channel {
                         let _ = b.delete_queue(&q);
                     }
                 }
+                // Drop any pending publisher-confirm tracking so a fresh channel
+                // starts clean (a queue that died mid-publish would otherwise
+                // wedge unconfirmed entries forever).
+                state.unconfirmed.clear();
                 myself.stop(None);
             }
         }
