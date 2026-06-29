@@ -13,8 +13,8 @@ use amqp_codec::frame::Frame;
 use amqp_codec::generated::{
     AmqpMethod, BasicAckArgs, BasicCancelArgs, BasicCancelOkArgs, BasicConsumeArgs,
     BasicConsumeOkArgs, BasicDeliverArgs, BasicGetArgs, BasicGetEmptyArgs, BasicGetOkArgs,
-    BasicProperties, BasicPublishArgs, ChannelOpenOkArgs, ExchangeDeclareArgs, QueueBindArgs,
-    QueueDeclareArgs, QueueDeclareOkArgs,
+    BasicNackArgs, BasicProperties, BasicPublishArgs, ChannelOpenOkArgs, ExchangeDeclareArgs,
+    QueueBindArgs, QueueDeclareArgs, QueueDeclareOkArgs,
 };
 use bytes::Bytes;
 use ractor::{Actor, ActorProcessingErr, ActorRef};
@@ -52,6 +52,10 @@ pub enum ChannelMessage {
     GetResponse(GetResponse),
     /// A queue actor confirmed a publish's persistence (publisher confirms).
     Confirmed(u64),
+    /// A queue.delete / queue.purge result (count) to write back to the client.
+    QueueOpResult {
+        method: AmqpMethod,
+    },
     /// Force-stop the channel (e.g. connection closing).
     Close,
 }
@@ -179,6 +183,20 @@ impl Channel {
                 } else {
                     queue
                 };
+                // exclusive: AMQP requires a 405 RESOURCE_LOCKED if the name is
+                // already in use (对位 rabbit_amqqueue declare exclusive check).
+                if exclusive && state.broker.read().unwrap().queue_actor(&name).is_some() {
+                    write_method(
+                        state,
+                        AmqpMethod::ChannelClose(amqp_codec::generated::ChannelCloseArgs {
+                            reply_code: 405,
+                            reply_text: format!("RESOURCE_LOCKED - queue '{name}' already exists"),
+                            class_id: 50,
+                            method_id: 10,
+                        }),
+                    );
+                    return;
+                }
                 // Durable queues get a SegmentStore backing (fresh, empty here;
                 // recovery uses SegmentStore::open on startup).
                 let backing: Option<Box<dyn rabbit_queue_classic::BackingQueue>> = if durable {
@@ -339,6 +357,86 @@ impl Channel {
                     let _ = q.send_message(QueueMessage::Ack(msg_id));
                 }
             }
+            AmqpMethod::BasicNack(args) => {
+                // Nack one or many (multiple); requeue or drop.
+                let BasicNackArgs { delivery_tag, multiple, requeue } = args;
+                let targets: Vec<(ActorRef<QueueMessage>, MsgId)> = if multiple {
+                    state
+                        .unacked
+                        .iter()
+                        .filter(|(&t, _)| t <= delivery_tag)
+                        .map(|(t, (q, m))| (q.clone(), *m))
+                        .collect()
+                } else {
+                    state
+                        .unacked
+                        .get(&delivery_tag)
+                        .map(|(q, m)| (q.clone(), *m))
+                        .into_iter()
+                        .collect()
+                };
+                let tags: Vec<u64> = if multiple {
+                    state.unacked.keys().filter(|&&t| t <= delivery_tag).copied().collect()
+                } else {
+                    vec![delivery_tag]
+                };
+                for t in tags {
+                    state.unacked.remove(&t);
+                }
+                for (q, msg_id) in targets {
+                    let _ = q.send_message(QueueMessage::Nack { msg_id, requeue });
+                }
+            }
+            AmqpMethod::BasicReject(args) => {
+                let amqp_codec::generated::BasicRejectArgs { delivery_tag, requeue } = args;
+                if let Some((q, msg_id)) = state.unacked.remove(&delivery_tag) {
+                    let _ = q.send_message(QueueMessage::Nack { msg_id, requeue });
+                }
+            }
+            AmqpMethod::QueueDelete(args) => {
+                let amqp_codec::generated::QueueDeleteArgs {
+                    queue, nowait, ..
+                } = args;
+                let reply = if nowait { None } else { Some(myself.clone()) };
+                let qa = state.broker.read().unwrap().queue_actor(&queue);
+                match qa {
+                    Some(qa) => {
+                        let _ = qa.send_message(QueueMessage::Delete { reply });
+                    }
+                    None => {
+                        write_method(
+                            state,
+                            AmqpMethod::ChannelClose(amqp_codec::generated::ChannelCloseArgs {
+                                reply_code: 404,
+                                reply_text: format!("NOT_FOUND - no queue '{queue}'"),
+                                class_id: 50,
+                                method_id: 40,
+                            }),
+                        );
+                    }
+                }
+            }
+            AmqpMethod::QueuePurge(args) => {
+                let amqp_codec::generated::QueuePurgeArgs { queue, nowait, .. } = args;
+                let reply = if nowait { None } else { Some(myself.clone()) };
+                let qa = state.broker.read().unwrap().queue_actor(&queue);
+                match qa {
+                    Some(qa) => {
+                        let _ = qa.send_message(QueueMessage::Purge { reply });
+                    }
+                    None => {
+                        write_method(
+                            state,
+                            AmqpMethod::ChannelClose(amqp_codec::generated::ChannelCloseArgs {
+                                reply_code: 404,
+                                reply_text: format!("NOT_FOUND - no queue '{queue}'"),
+                                class_id: 50,
+                                method_id: 30,
+                            }),
+                        );
+                    }
+                }
+            }
             AmqpMethod::ConfirmSelect(_) => {
                 if state.confirm_mode {
                     // 对位 rabbit_channel: confirm.select on an already-confirming
@@ -483,6 +581,9 @@ impl Actor for Channel {
                         );
                     }
                 }
+            }
+            ChannelMessage::QueueOpResult { method } => {
+                write_method(state, method);
             }
             ChannelMessage::Close => {
                 // Tear down exclusive queues owned by this channel (对位

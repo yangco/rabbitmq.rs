@@ -6,6 +6,7 @@
 
 use std::collections::{HashMap, VecDeque};
 
+use amqp_codec::generated::AmqpMethod;
 use amqp_codec::ContentMessage;
 use ractor::{Actor, ActorProcessingErr, ActorRef};
 use tracing::debug;
@@ -75,6 +76,13 @@ pub enum QueueMessage {
     },
     /// Acknowledge (free) an unacked message by msg_id.
     Ack(MsgId),
+    /// Negatively acknowledge an unacked message (basic.nack/reject).
+    /// `requeue=true` puts it back at the front of the backlog; false drops it.
+    Nack { msg_id: MsgId, requeue: bool },
+    /// Delete the queue (basic.queue.delete). Reply with the message count.
+    Delete { reply: Option<ActorRef<ChannelMessage>> },
+    /// Purge the backlog (basic.queue.purge). Reply with the purged count.
+    Purge { reply: Option<ActorRef<ChannelMessage>> },
 }
 
 pub struct QueueState {
@@ -320,6 +328,55 @@ impl Actor for Queue {
                 }
                 // A freed credit may let a pending backlog message through.
                 Self::pump(state);
+            }
+            QueueMessage::Nack { msg_id, requeue } => {
+                // For a dropped message (requeue=false) free its disk slot.
+                if !requeue {
+                    if let Some(b) = state.backing.as_mut() {
+                        let _ = b.mark_acked(msg_id);
+                    }
+                }
+                // Remove from unacked + release prefetch credit.
+                if let Some((tag, qm)) = state.unacked.remove(&msg_id) {
+                    if let Some(tag) = tag {
+                        if let Some(v) = state.consumer_unacked.get_mut(&tag) {
+                            *v = v.saturating_sub(1);
+                        }
+                    }
+                    if requeue {
+                        // Put it back at the front of the backlog for re-delivery.
+                        state.messages.push_front(qm);
+                    }
+                }
+                Self::pump(state);
+            }
+            QueueMessage::Delete { reply } => {
+                let count = state.messages.len() as u32;
+                if let Some(chan) = reply {
+                    let _ = chan.send_message(ChannelMessage::QueueOpResult {
+                        method: AmqpMethod::QueueDeleteOk(
+                            amqp_codec::generated::QueueDeleteOkArgs { message_count: count },
+                        ),
+                    });
+                }
+                let name = state.name.clone();
+                let broker = state.broker.clone();
+                let myself2 = myself.clone();
+                if let Ok(mut b) = broker.write() {
+                    let _ = b.delete_queue(&name);
+                }
+                myself2.stop(None);
+            }
+            QueueMessage::Purge { reply } => {
+                let count = state.messages.len() as u32;
+                state.messages.clear();
+                if let Some(chan) = reply {
+                    let _ = chan.send_message(ChannelMessage::QueueOpResult {
+                        method: AmqpMethod::QueuePurgeOk(
+                            amqp_codec::generated::QueuePurgeOkArgs { message_count: count },
+                        ),
+                    });
+                }
             }
         }
         Ok(())

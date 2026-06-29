@@ -666,3 +666,119 @@ async fn future_recv(c: &mut AmqpClient) {
     // Reads one frame; used only inside a timeout to assert nothing arrives.
     let _ = c.recv_frame().await;
 }
+
+#[tokio::test]
+async fn nack_requeue_redelivers() {
+    let addr = spawn_broker().await;
+    let mut c = AmqpClient::connect_and_handshake(&addr).await;
+    declare_queue(&mut c, "nq").await;
+    // Consume manual-ack.
+    c.send_frame(&Frame::Method {
+        channel: 1,
+        method: AmqpMethod::BasicConsume(BasicConsumeArgs {
+            ticket: 0, queue: "nq".into(), consumer_tag: String::new(),
+            no_local: false, no_ack: false, exclusive: false, nowait: false,
+            arguments: Default::default(),
+        }),
+    }).await;
+    let _ = c.recv_frame().await; // ConsumeOk
+    c.publish("", "nq", b"data").await;
+    // First delivery.
+    let d1 = c.recv_frame().await;
+    let tag = match d1 {
+        Frame::Method { method: AmqpMethod::BasicDeliver(a), .. } => a.delivery_tag,
+        other => panic!("expected Deliver, got {other:?}"),
+    };
+    let _ = c.recv_frame().await; // header
+    let _ = c.recv_frame().await; // body
+    // Nack with requeue=true.
+    c.send_frame(&Frame::Method {
+        channel: 1,
+        method: AmqpMethod::BasicNack(amqp_codec::generated::BasicNackArgs {
+            delivery_tag: tag, multiple: false, requeue: true,
+        }),
+    }).await;
+    // Expect re-delivery.
+    let d2 = c.recv_frame().await;
+    assert!(matches!(d2, Frame::Method { method: AmqpMethod::BasicDeliver(_), .. }));
+}
+
+#[tokio::test]
+async fn queue_delete_removes_queue() {
+    let addr = spawn_broker().await;
+    let mut c = AmqpClient::connect_and_handshake(&addr).await;
+    declare_queue(&mut c, "dq2").await;
+    c.publish("", "dq2", b"msg").await;
+    // queue.delete → QueueDeleteOk with count.
+    c.send_frame(&Frame::Method {
+        channel: 1,
+        method: AmqpMethod::QueueDelete(amqp_codec::generated::QueueDeleteArgs {
+            ticket: 0, queue: "dq2".into(), if_unused: false, if_empty: false, nowait: false,
+        }),
+    }).await;
+    let ok = c.recv_frame().await;
+    assert!(matches!(ok, Frame::Method { method: AmqpMethod::QueueDeleteOk(_), .. }));
+    // Passive declare on the deleted queue → 404.
+    c.send_frame(&Frame::Method {
+        channel: 1,
+        method: AmqpMethod::QueueDeclare(QueueDeclareArgs {
+            ticket: 0, queue: "dq2".into(), passive: true, durable: false,
+            exclusive: false, auto_delete: false, nowait: false, arguments: Default::default(),
+        }),
+    }).await;
+    let reply = c.recv_frame().await;
+    assert!(matches!(reply, Frame::Method { method: AmqpMethod::ChannelClose(_), .. }));
+}
+
+#[tokio::test]
+async fn queue_purge_clears_backlog() {
+    let addr = spawn_broker().await;
+    let mut c = AmqpClient::connect_and_handshake(&addr).await;
+    declare_queue(&mut c, "pq2").await;
+    c.publish("", "pq2", b"a").await;
+    c.publish("", "pq2", b"b").await;
+    // queue.purge → QueuePurgeOk with count.
+    c.send_frame(&Frame::Method {
+        channel: 1,
+        method: AmqpMethod::QueuePurge(amqp_codec::generated::QueuePurgeArgs {
+            ticket: 0, queue: "pq2".into(), nowait: false,
+        }),
+    }).await;
+    let ok = c.recv_frame().await;
+    assert!(matches!(ok, Frame::Method { method: AmqpMethod::QueuePurgeOk(_), .. }));
+    // basic.get → empty.
+    c.send_frame(&Frame::Method {
+        channel: 1,
+        method: AmqpMethod::BasicGet(amqp_codec::generated::BasicGetArgs {
+            ticket: 0, queue: "pq2".into(), no_ack: true,
+        }),
+    }).await;
+    let empty = c.recv_frame().await;
+    assert!(matches!(empty, Frame::Method { method: AmqpMethod::BasicGetEmpty(_), .. }));
+}
+
+#[tokio::test]
+async fn exclusive_conflict_returns_405() {
+    let addr = spawn_broker().await;
+    let mut c = AmqpClient::connect_and_handshake(&addr).await;
+    // First exclusive declare succeeds.
+    c.send_frame(&Frame::Method {
+        channel: 1,
+        method: AmqpMethod::QueueDeclare(QueueDeclareArgs {
+            ticket: 0, queue: "exq2".into(), passive: false, durable: false,
+            exclusive: true, auto_delete: false, nowait: false, arguments: Default::default(),
+        }),
+    }).await;
+    let ok = c.recv_frame().await;
+    assert!(matches!(ok, Frame::Method { method: AmqpMethod::QueueDeclareOk(_), .. }));
+    // Second exclusive declare of same name → 405 RESOURCE_LOCKED.
+    c.send_frame(&Frame::Method {
+        channel: 1,
+        method: AmqpMethod::QueueDeclare(QueueDeclareArgs {
+            ticket: 0, queue: "exq2".into(), passive: false, durable: false,
+            exclusive: true, auto_delete: false, nowait: false, arguments: Default::default(),
+        }),
+    }).await;
+    let reply = c.recv_frame().await;
+    assert!(matches!(reply, Frame::Method { method: AmqpMethod::ChannelClose(_), .. }));
+}
