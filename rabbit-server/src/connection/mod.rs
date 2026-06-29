@@ -84,10 +84,16 @@ pub fn build_server_properties() -> FieldTable {
     t.push("platform", FieldValue::LongString(b"rust/tokio".to_vec()));
     t.push("copyright", FieldValue::LongString(b"MPL-2.0".to_vec()));
     t.push("information", FieldValue::LongString(b"Licensed under the MPL".to_vec()));
-    // capabilities sub-table (P1 advertises basic capabilities).
+    // capabilities sub-table. `publisher_confirms` and `basic.nack` must be
+    // advertised for pika/Java to use confirm.select / nack. 对位
+    // rabbit_reader:server_properties capabilities.
     let mut caps = FieldTable::new();
-    caps.push("connection.blocked", FieldValue::Bool(true));
+    caps.push("publisher_confirms", FieldValue::Bool(true));
     caps.push("consumer_cancel_notify", FieldValue::Bool(true));
+    caps.push("exchange_exchange_bindings", FieldValue::Bool(true));
+    caps.push("basic.nack", FieldValue::Bool(true));
+    caps.push("connection.blocked", FieldValue::Bool(true));
+    caps.push("authentication_failure_close", FieldValue::Bool(true));
     t.push("capabilities", FieldValue::Table(caps));
     t
 }
