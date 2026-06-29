@@ -29,6 +29,8 @@ pub enum NodeSupMessage {
 pub struct NodeSupArgs {
     pub bind: String,
     pub data_dir: crate::storage::DataDir,
+    /// Optional Raft handle for cluster mode (P11). None = standalone.
+    pub raft: Option<rabbit_cluster::Raft>,
 }
 
 /// Top-level supervisor actor.
@@ -46,6 +48,7 @@ impl Actor for NodeSup {
     ) -> Result<Self::State, ActorProcessingErr> {
         let bind = args.bind;
         let data_dir = args.data_dir;
+        let raft = args.raft;
         // Recover durable state before accepting connections.
         let broker = crate::recovery::recover(data_dir).await.map_err(|e| {
             error!(error = ?e, "recovery failed");
@@ -62,7 +65,7 @@ impl Actor for NodeSup {
 
         let sup = myself.clone();
         tokio::spawn(async move {
-            run_accept_loop(sup, bind, broker).await;
+            run_accept_loop(sup, bind, broker, raft).await;
         });
         Ok(())
     }
@@ -85,7 +88,7 @@ impl Actor for NodeSup {
 
 /// Bind `bind` and accept connections forever, spawning reader+writer per conn.
 /// 对位: ranch acceptor loop + rabbit_connection_sup per connection.
-async fn run_accept_loop(sup: ActorRef<NodeSupMessage>, bind: String, broker: crate::broker::SharedBroker) {
+async fn run_accept_loop(sup: ActorRef<NodeSupMessage>, bind: String, broker: crate::broker::SharedBroker, raft: Option<rabbit_cluster::Raft>) {
     let listener = match TcpListener::bind(&bind).await {
         Ok(l) => {
             info!(%bind, "rabbitmq.rs listening");
@@ -99,7 +102,7 @@ async fn run_accept_loop(sup: ActorRef<NodeSupMessage>, bind: String, broker: cr
             return;
         }
     };
-    serve_listener(listener, broker, crate::auth_store::default_store()).await;
+    serve_listener(listener, broker, crate::auth_store::default_store(), raft).await;
 }
 
 /// Accept connections on an existing listener. Exposed so tests can bind a
@@ -110,6 +113,7 @@ pub async fn serve_listener(
     listener: TcpListener,
     broker: crate::broker::SharedBroker,
     users: crate::auth_store::SharedUserStore,
+    raft: Option<rabbit_cluster::Raft>,
 ) {
     let mut conn_id: u64 = 0;
     loop {
@@ -120,8 +124,9 @@ pub async fn serve_listener(
                 let (read_half, write_half) = sock.into_split();
                 let broker = broker.clone();
                 let users = users.clone();
+                let raft = raft.clone();
                 tokio::spawn(async move {
-                    if let Err(e) = spawn_connection(read_half, write_half, broker, users).await {
+                    if let Err(e) = spawn_connection(read_half, write_half, broker, users, raft).await {
                         error!(error = ?e, "connection setup failed");
                     }
                 });
@@ -140,6 +145,7 @@ async fn spawn_connection(
     write_half: tokio::net::tcp::OwnedWriteHalf,
     broker: crate::broker::SharedBroker,
     users: crate::auth_store::SharedUserStore,
+    raft: Option<rabbit_cluster::Raft>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let (writer_ref, writer_handle) = Actor::spawn(None, ConnectionWriter, write_half).await?;
     let (_reader_ref, reader_handle) = Actor::spawn(
@@ -150,6 +156,7 @@ async fn spawn_connection(
             writer: writer_ref,
             broker,
             users,
+            raft,
         },
     )
     .await?;

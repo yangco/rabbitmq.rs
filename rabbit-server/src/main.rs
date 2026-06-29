@@ -22,10 +22,34 @@ async fn main() {
     let data_dir = rabbit_server::storage::DataDir::from_env();
     info!(%bind, data_dir = ?data_dir.root, "starting rabbitmq.rs");
 
+    // P11: cluster mode — if RABBITMQ_RS_NODE_ID is set, start Raft.
+    let raft = if let Ok(id_str) = std::env::var("RABBITMQ_RS_NODE_ID") {
+        let node_id: u64 = id_str.parse().unwrap_or(0);
+        let cluster_bind = std::env::var("RABBITMQ_RS_CLUSTER_BIND")
+            .unwrap_or_else(|_| "0.0.0.0:5673".to_string());
+        info!(node_id, %cluster_bind, "cluster mode: starting Raft");
+        match rabbit_cluster::create_single_node(node_id, cluster_bind.clone()).await {
+            Ok((raft, _store)) => {
+                // Spawn cluster RPC server.
+                let raft_clone = raft.clone();
+                tokio::spawn(async move {
+                    rabbit_cluster::network::serve_cluster_rpc(&cluster_bind, raft_clone).await;
+                });
+                Some(raft)
+            }
+            Err(e) => {
+                tracing::error!(error = %e, "failed to start Raft; continuing standalone");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
     let (sup_ref, handle) = Actor::spawn(
         None,
         NodeSup,
-        NodeSupArgs { bind, data_dir },
+        NodeSupArgs { bind, data_dir, raft },
     )
     .await
     .expect("failed to start NodeSup");

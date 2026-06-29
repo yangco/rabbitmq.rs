@@ -53,6 +53,7 @@ pub struct ReaderArgs {
     pub writer: ActorRef<WriterMessage>,
     pub broker: crate::broker::SharedBroker,
     pub users: crate::auth_store::SharedUserStore,
+    pub raft: Option<rabbit_cluster::Raft>,
 }
 
 /// Per-connection mutable state.
@@ -60,6 +61,7 @@ pub struct ReaderState {
     writer: ActorRef<WriterMessage>,
     broker: crate::broker::SharedBroker,
     users: crate::auth_store::SharedUserStore,
+    raft: Option<rabbit_cluster::Raft>,
     conn_state: ConnectionState,
     /// Authenticated username, set after StartOk.
     username: Option<String>,
@@ -97,6 +99,7 @@ impl Actor for ConnectionReader {
             writer: args.writer,
             broker: args.broker,
             users: args.users,
+            raft: args.raft,
             conn_state: ConnectionState::WaitingHeader,
             username: None,
             frame_max: FRAME_MIN_SIZE,
@@ -352,7 +355,7 @@ impl ConnectionReader {
                     channel,
                     writer: state.writer.clone(),
                     broker: state.broker.clone(),
-                    raft: None, // P11 T4: cluster Raft handle wired here
+                    raft: state.raft.clone(),
                 },
             )
             .await?;
@@ -547,6 +550,7 @@ mod tests {
                 writer: writer_ref,
                 broker: crate::broker::Broker::shared(),
                 users: crate::auth_store::default_store(),
+                raft: None,
             },
         )
         .await
