@@ -99,14 +99,18 @@ async fn run_accept_loop(sup: ActorRef<NodeSupMessage>, bind: String, broker: cr
             return;
         }
     };
-    serve_listener(listener, broker).await;
+    serve_listener(listener, broker, crate::auth_store::default_store()).await;
 }
 
 /// Accept connections on an existing listener. Exposed so tests can bind a
 /// listener on an ephemeral port and drive the real broker against it.
 /// `broker` is shared across all connections (so queues declared on one
 /// connection are visible to others).
-pub async fn serve_listener(listener: TcpListener, broker: crate::broker::SharedBroker) {
+pub async fn serve_listener(
+    listener: TcpListener,
+    broker: crate::broker::SharedBroker,
+    users: crate::auth_store::SharedUserStore,
+) {
     let mut conn_id: u64 = 0;
     loop {
         match listener.accept().await {
@@ -115,8 +119,9 @@ pub async fn serve_listener(listener: TcpListener, broker: crate::broker::Shared
                 info!(conn_id, %peer, "connection accepted");
                 let (read_half, write_half) = sock.into_split();
                 let broker = broker.clone();
+                let users = users.clone();
                 tokio::spawn(async move {
-                    if let Err(e) = spawn_connection(read_half, write_half, broker).await {
+                    if let Err(e) = spawn_connection(read_half, write_half, broker, users).await {
                         error!(error = ?e, "connection setup failed");
                     }
                 });
@@ -134,6 +139,7 @@ async fn spawn_connection(
     read_half: tokio::net::tcp::OwnedReadHalf,
     write_half: tokio::net::tcp::OwnedWriteHalf,
     broker: crate::broker::SharedBroker,
+    users: crate::auth_store::SharedUserStore,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let (writer_ref, writer_handle) = Actor::spawn(None, ConnectionWriter, write_half).await?;
     let (_reader_ref, reader_handle) = Actor::spawn(
@@ -143,6 +149,7 @@ async fn spawn_connection(
             read_half,
             writer: writer_ref,
             broker,
+            users,
         },
     )
     .await?;

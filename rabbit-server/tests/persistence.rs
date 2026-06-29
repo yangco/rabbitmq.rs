@@ -45,7 +45,7 @@ async fn spawn_recovered(data_dir: DataDir) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap().to_string();
     tokio::spawn(async move {
-        serve_listener(listener, broker).await;
+        serve_listener(listener, broker, rabbit_server::auth_store::default_store()).await;
     });
     addr
 }

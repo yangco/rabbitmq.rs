@@ -5,6 +5,7 @@
 //! thin entrypoint over this crate.
 
 pub mod broker;
+pub mod auth_store;
 pub mod channel;
 pub mod connection;
 pub mod content;

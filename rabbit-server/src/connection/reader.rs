@@ -52,12 +52,14 @@ pub struct ReaderArgs {
     pub read_half: OwnedReadHalf,
     pub writer: ActorRef<WriterMessage>,
     pub broker: crate::broker::SharedBroker,
+    pub users: crate::auth_store::SharedUserStore,
 }
 
 /// Per-connection mutable state.
 pub struct ReaderState {
     writer: ActorRef<WriterMessage>,
     broker: crate::broker::SharedBroker,
+    users: crate::auth_store::SharedUserStore,
     conn_state: ConnectionState,
     /// Authenticated username, set after StartOk.
     username: Option<String>,
@@ -94,6 +96,7 @@ impl Actor for ConnectionReader {
         Ok(ReaderState {
             writer: args.writer,
             broker: args.broker,
+            users: args.users,
             conn_state: ConnectionState::WaitingHeader,
             username: None,
             frame_max: FRAME_MIN_SIZE,
@@ -161,7 +164,7 @@ impl ConnectionReader {
                 version_major: 0,
                 version_minor: 9,
                 server_properties: build_server_properties(),
-                mechanisms: b"PLAIN".to_vec(),
+                mechanisms: b"PLAIN AMQPLAIN".to_vec(),
                 locales: b"en_US".to_vec(),
             }),
         };
@@ -226,7 +229,7 @@ impl ConnectionReader {
     ) -> Result<(), ActorProcessingErr> {
         match (state.conn_state, method) {
             (ConnectionState::Starting, AmqpMethod::ConnectionStartOk(args)) => {
-                match authenticate(&args.mechanism, &args.response) {
+                match authenticate(&args.mechanism, &args.response, &state.users) {
                     Ok(user) => {
                         state.username = Some(user);
                         // Send Connection.Tune. 对位 rabbit_reader.erl:1563.
@@ -542,6 +545,7 @@ mod tests {
                 read_half,
                 writer: writer_ref,
                 broker: crate::broker::Broker::shared(),
+                users: crate::auth_store::default_store(),
             },
         )
         .await
@@ -571,7 +575,7 @@ mod tests {
         };
         assert_eq!(vmaj, 0);
         assert_eq!(vmin, 9);
-        assert_eq!(mechs, b"PLAIN".to_vec());
+        assert_eq!(mechs, b"PLAIN AMQPLAIN".to_vec());
         assert_eq!(locales, b"en_US".to_vec());
 
         // 3. Send StartOk with PLAIN guest/guest.

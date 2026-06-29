@@ -25,7 +25,7 @@ pub enum AuthError {
 ///
 /// Wire format (对位 rabbit_auth_mechanism_plain.erl:74 `extract_elem`):
 ///   `[0x00] <authcid> [0x00] <passwd>`
-pub fn parse_plain_response(resp: &[u8]) -> Result<(&str, &str), AuthError> {
+pub fn parse_plain_response(resp: &[u8]) -> Result<(String, String), AuthError> {
     if resp.is_empty() || resp[0] != 0 {
         return Err(AuthError::MalformedPlain);
     }
@@ -34,24 +34,58 @@ pub fn parse_plain_response(resp: &[u8]) -> Result<(&str, &str), AuthError> {
         .iter()
         .position(|&b| b == 0)
         .ok_or(AuthError::MalformedPlain)?;
-    let user = std::str::from_utf8(&rest[..nul]).map_err(|_| AuthError::BadEncoding)?;
-    let pass = std::str::from_utf8(&rest[nul + 1..]).map_err(|_| AuthError::BadEncoding)?;
+    let user = std::str::from_utf8(&rest[..nul])
+        .map_err(|_| AuthError::BadEncoding)?
+        .to_string();
+    let pass = std::str::from_utf8(&rest[nul + 1..])
+        .map_err(|_| AuthError::BadEncoding)?
+        .to_string();
     Ok((user, pass))
 }
 
 /// Authenticate a connection given the client's chosen mechanism and response.
 /// On success returns the authenticated username.
-pub fn authenticate(mechanism: &str, response: &[u8]) -> Result<String, AuthError> {
-    if mechanism != "PLAIN" {
-        return Err(AuthError::UnsupportedMechanism(mechanism.to_string()));
+///
+/// P8: supports PLAIN + AMQPLAIN against a [`UserStore`](crate::auth_store).
+pub fn authenticate(
+    mechanism: &str,
+    response: &[u8],
+    users: &crate::auth_store::SharedUserStore,
+) -> Result<String, AuthError> {
+    let (user, pass) = match mechanism {
+        "PLAIN" => parse_plain_response(response)?,
+        "AMQPLAIN" => parse_amqplain_response(response)?,
+        other => return Err(AuthError::UnsupportedMechanism(other.to_string())),
+    };
+    let store = users.read().unwrap();
+    let entry = store
+        .get(&user)
+        .ok_or(AuthError::AccessRefused)?;
+    if entry.password != pass {
+        return Err(AuthError::AccessRefused);
     }
-    let (user, pass) = parse_plain_response(response)?;
-    // P1 user table: guest/guest only.
-    if user == "guest" && pass == "guest" {
-        Ok("guest".to_string())
-    } else {
-        Err(AuthError::AccessRefused)
-    }
+    Ok(user)
+}
+
+/// Parse an AMQPLAIN response (a field table with login + password longstr).
+fn parse_amqplain_response(resp: &[u8]) -> Result<(String, String), AuthError> {
+    let mut cursor = resp;
+    let table = amqp_codec::domain::read_table(&mut cursor).map_err(|_| AuthError::MalformedPlain)?;
+    let login = table
+        .get("LOGIN")
+        .and_then(|v| match v {
+            amqp_codec::domain::FieldValue::LongString(b) => String::from_utf8(b.clone()).ok(),
+            _ => None,
+        })
+        .ok_or(AuthError::MalformedPlain)?;
+    let password = table
+        .get("PASSWORD")
+        .and_then(|v| match v {
+            amqp_codec::domain::FieldValue::LongString(b) => String::from_utf8(b.clone()).ok(),
+            _ => None,
+        })
+        .ok_or(AuthError::MalformedPlain)?;
+    Ok((login, password))
 }
 
 #[cfg(test)]
@@ -104,27 +138,31 @@ mod tests {
     #[test]
     fn authenticate_guest_succeeds() {
         let resp = plain("guest", "guest");
-        assert_eq!(authenticate("PLAIN", &resp).unwrap(), "guest");
+        let store = crate::auth_store::default_store();
+        assert_eq!(authenticate("PLAIN", &resp, &store).unwrap(), "guest");
     }
 
     #[test]
     fn authenticate_wrong_password_refused() {
         let resp = plain("guest", "wrong");
-        assert_eq!(authenticate("PLAIN", &resp), Err(AuthError::AccessRefused));
+        let store = crate::auth_store::default_store();
+        assert_eq!(authenticate("PLAIN", &resp, &store), Err(AuthError::AccessRefused));
     }
 
     #[test]
     fn authenticate_unknown_user_refused() {
         let resp = plain("nobody", "x");
-        assert_eq!(authenticate("PLAIN", &resp), Err(AuthError::AccessRefused));
+        let store = crate::auth_store::default_store();
+        assert_eq!(authenticate("PLAIN", &resp, &store), Err(AuthError::AccessRefused));
     }
 
     #[test]
-    fn authenticate_rejects_non_plain_mechanism() {
+    fn authenticate_rejects_unsupported_mechanism() {
         let resp = plain("guest", "guest");
+        let store = crate::auth_store::default_store();
         assert_eq!(
-            authenticate("AMQPLAIN", &resp),
-            Err(AuthError::UnsupportedMechanism("AMQPLAIN".into()))
+            authenticate("EXTERNAL", &resp, &store),
+            Err(AuthError::UnsupportedMechanism("EXTERNAL".into()))
         );
     }
 }
