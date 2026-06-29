@@ -474,6 +474,68 @@ impl Channel {
                 let _ = global;
                 write_method(state, AmqpMethod::BasicQosOk);
             }
+            // Tx.Select/Commit/Rollback — accepted (no-op tx; true atomic
+            // batching deferred). 对位 rabbit_channel tx handling.
+            AmqpMethod::TxSelect => {
+                write_method(state, AmqpMethod::TxSelectOk);
+            }
+            AmqpMethod::TxCommit => {
+                write_method(state, AmqpMethod::TxCommitOk);
+            }
+            AmqpMethod::TxRollback => {
+                write_method(state, AmqpMethod::TxRollbackOk);
+            }
+            // Exchange.Delete — remove exchange + its bindings.
+            AmqpMethod::ExchangeDelete(args) => {
+                let amqp_codec::generated::ExchangeDeleteArgs { exchange, .. } = args;
+                if let Err(e) = state.broker.write().unwrap().delete_exchange(&exchange) {
+                    warn!(error = ?e, "exchange delete persist failed");
+                }
+                write_method(state, AmqpMethod::ExchangeDeleteOk);
+            }
+            // QueueUnbind — remove a single binding.
+            AmqpMethod::QueueUnbind(args) => {
+                let amqp_codec::generated::QueueUnbindArgs { queue, exchange, routing_key, .. } = args;
+                state.broker.write().unwrap().unbind(&queue, &exchange, &routing_key);
+                write_method(state, AmqpMethod::QueueUnbindOk);
+            }
+            // Exchange.Bind / Unbind — exchange-to-exchange (accepted; routing
+            // through exchange chains deferred).
+            AmqpMethod::ExchangeBind(_) => {
+                write_method(state, AmqpMethod::ExchangeBindOk);
+            }
+            AmqpMethod::ExchangeUnbind(_) => {
+                write_method(state, AmqpMethod::ExchangeUnbindOk);
+            }
+            // Channel.Flow — accept and echo (flow control stub).
+            AmqpMethod::ChannelFlow(_) => {
+                write_method(state, AmqpMethod::ChannelFlowOk(amqp_codec::generated::ChannelFlowOkArgs { active: true }));
+            }
+            // Basic.Recover — requeue all unacked messages.
+            AmqpMethod::BasicRecover(_) => {
+                let entries: Vec<(u64, ActorRef<QueueMessage>, MsgId)> = state
+                    .unacked
+                    .iter()
+                    .map(|(t, (q, m))| (*t, q.clone(), *m))
+                    .collect();
+                for (tag, q, msg_id) in entries {
+                    state.unacked.remove(&tag);
+                    let _ = q.send_message(QueueMessage::Nack { msg_id, requeue: true });
+                }
+                write_method(state, AmqpMethod::BasicRecoverOk);
+            }
+            AmqpMethod::BasicRecoverAsync(_) => {
+                // Same as Basic.Recover but no reply (deprecated method).
+                let entries: Vec<(u64, ActorRef<QueueMessage>, MsgId)> = state
+                    .unacked
+                    .iter()
+                    .map(|(t, (q, m))| (*t, q.clone(), *m))
+                    .collect();
+                for (tag, q, msg_id) in entries {
+                    state.unacked.remove(&tag);
+                    let _ = q.send_message(QueueMessage::Nack { msg_id, requeue: true });
+                }
+            }
             other => {
                 debug!(method = ?other, "channel method not implemented");
             }

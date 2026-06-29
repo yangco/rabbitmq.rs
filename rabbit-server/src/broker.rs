@@ -99,6 +99,27 @@ impl Broker {
         self.meta.bindings.remove(name);
     }
 
+    /// Delete an exchange (client-driven): remove from metadata + bindings.
+    /// If durable, persist DeleteExchange op. 对位 rabbit_exchange:delete.
+    pub fn delete_exchange(&mut self, name: &str) -> std::io::Result<()> {
+        self.meta.exchanges.remove(name);
+        self.meta.bindings.remove(name);
+        if let Some(wal) = &self.meta_wal {
+            wal.append(&crate::storage::MetaOp::DeleteExchange {
+                name: name.to_string(),
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Remove a single binding (client-driven QueueUnbind). 对位
+    /// rabbit_db_binding:remove_binding.
+    pub fn unbind(&mut self, queue: &str, exchange: &str, routing_key: &str) {
+        if let Some(bindings) = self.meta.bindings.get_mut(exchange) {
+            bindings.retain(|b| !(b.queue == queue && b.routing_key == routing_key));
+        }
+    }
+
     /// Register a queue's metadata and its live actor (client-driven): apply
     /// in-memory + append DeclareQueue if durable. Recovery uses
     /// [`Broker::apply_queue`].

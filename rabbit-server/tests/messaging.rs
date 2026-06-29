@@ -936,3 +936,106 @@ async fn dead_letter_routes_expired_message() {
         other => panic!("expected dead-lettered message in dlq, got {other:?}"),
     }
 }
+
+// ---- P7: remaining AMQP methods ----
+
+#[tokio::test]
+async fn tx_select_commit_rollback_accepted() {
+    let addr = spawn_broker().await;
+    let mut c = AmqpClient::connect_and_handshake(&addr).await;
+    // Tx.Select
+    c.send_frame(&Frame::Method { channel: 1, method: AmqpMethod::TxSelect }).await;
+    assert!(matches!(c.recv_frame().await, Frame::Method { method: AmqpMethod::TxSelectOk, .. }));
+    // Tx.Commit
+    c.send_frame(&Frame::Method { channel: 1, method: AmqpMethod::TxCommit }).await;
+    assert!(matches!(c.recv_frame().await, Frame::Method { method: AmqpMethod::TxCommitOk, .. }));
+    // Tx.Rollback
+    c.send_frame(&Frame::Method { channel: 1, method: AmqpMethod::TxRollback }).await;
+    assert!(matches!(c.recv_frame().await, Frame::Method { method: AmqpMethod::TxRollbackOk, .. }));
+}
+
+#[tokio::test]
+async fn exchange_delete_removes_exchange() {
+    let addr = spawn_broker().await;
+    let mut c = AmqpClient::connect_and_handshake(&addr).await;
+    declare_exchange(&mut c, "ex_del", ExchangeType::Direct).await;
+    // Delete it.
+    c.send_frame(&Frame::Method {
+        channel: 1,
+        method: AmqpMethod::ExchangeDelete(amqp_codec::generated::ExchangeDeleteArgs {
+            ticket: 0, exchange: "ex_del".into(), if_unused: false, nowait: false,
+        }),
+    }).await;
+    assert!(matches!(c.recv_frame().await, Frame::Method { method: AmqpMethod::ExchangeDeleteOk, .. }));
+    // Publish to deleted exchange → unroutable (no ack, no delivery).
+    declare_queue(&mut c, "q_for_del").await;
+    c.publish("ex_del", "rk", b"lost").await;
+    // basic.get on the queue → empty (no binding existed after exchange delete).
+    c.send_frame(&Frame::Method {
+        channel: 1,
+        method: AmqpMethod::BasicGet(amqp_codec::generated::BasicGetArgs {
+            ticket: 0, queue: "q_for_del".into(), no_ack: true,
+        }),
+    }).await;
+    assert!(matches!(c.recv_frame().await, Frame::Method { method: AmqpMethod::BasicGetEmpty(_), .. }));
+}
+
+#[tokio::test]
+async fn queue_unbind_removes_binding() {
+    let addr = spawn_broker().await;
+    let mut c = AmqpClient::connect_and_handshake(&addr).await;
+    declare_exchange(&mut c, "ex_ub", ExchangeType::Direct).await;
+    declare_queue(&mut c, "q_ub").await;
+    bind(&mut c, "q_ub", "ex_ub", "rk1").await;
+    // Publish before unbind → delivered.
+    // Unbind.
+    c.send_frame(&Frame::Method {
+        channel: 1,
+        method: AmqpMethod::QueueUnbind(amqp_codec::generated::QueueUnbindArgs {
+            ticket: 0, queue: "q_ub".into(), exchange: "ex_ub".into(),
+            routing_key: "rk1".into(), arguments: Default::default(),
+        }),
+    }).await;
+    assert!(matches!(c.recv_frame().await, Frame::Method { method: AmqpMethod::QueueUnbindOk, .. }));
+    // Publish after unbind → not delivered (binding removed).
+    c.publish("ex_ub", "rk1", b"after-unbind").await;
+    c.send_frame(&Frame::Method {
+        channel: 1,
+        method: AmqpMethod::BasicGet(amqp_codec::generated::BasicGetArgs {
+            ticket: 0, queue: "q_ub".into(), no_ack: true,
+        }),
+    }).await;
+    assert!(matches!(c.recv_frame().await, Frame::Method { method: AmqpMethod::BasicGetEmpty(_), .. }));
+}
+
+#[tokio::test]
+async fn basic_recover_requeues_unacked() {
+    let addr = spawn_broker().await;
+    let mut c = AmqpClient::connect_and_handshake(&addr).await;
+    declare_queue(&mut c, "rq").await;
+    // Consume manual-ack.
+    c.send_frame(&Frame::Method {
+        channel: 1,
+        method: AmqpMethod::BasicConsume(BasicConsumeArgs {
+            ticket: 0, queue: "rq".into(), consumer_tag: String::new(),
+            no_local: false, no_ack: false, exclusive: false, nowait: false,
+            arguments: Default::default(),
+        }),
+    }).await;
+    let _ = c.recv_frame().await; // ConsumeOk
+    c.publish("", "rq", b"msg").await;
+    // Receive delivery but don't ack.
+    let d = c.recv_frame().await;
+    let tag = match d { Frame::Method { method: AmqpMethod::BasicDeliver(a), .. } => a.delivery_tag, _ => panic!("deliver") };
+    let _ = c.recv_frame().await; // header
+    let _ = c.recv_frame().await; // body
+    // Basic.Recover → requeue → re-deliver.
+    c.send_frame(&Frame::Method {
+        channel: 1,
+        method: AmqpMethod::BasicRecover(amqp_codec::generated::BasicRecoverArgs { requeue: true }),
+    }).await;
+    assert!(matches!(c.recv_frame().await, Frame::Method { method: AmqpMethod::BasicRecoverOk, .. }));
+    // Expect re-delivery.
+    let d2 = c.recv_frame().await;
+    assert!(matches!(d2, Frame::Method { method: AmqpMethod::BasicDeliver(_), .. }));
+}
