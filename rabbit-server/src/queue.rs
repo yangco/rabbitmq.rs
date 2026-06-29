@@ -86,6 +86,8 @@ pub enum QueueMessage {
     Delete { reply: Option<ActorRef<ChannelMessage>> },
     /// Purge the backlog (basic.queue.purge). Reply with the purged count.
     Purge { reply: Option<ActorRef<ChannelMessage>> },
+    /// Periodic batch-fsync of dirty segment files + WAL (P9).
+    Sync,
 }
 
 pub struct QueueState {
@@ -222,7 +224,8 @@ impl Actor for Queue {
                 enqueued_at: now_ms(),
             });
         }
-        Ok(QueueState {
+        let timer_ref = myself.clone();
+        let state = QueueState {
             messages,
             consumers: Vec::new(),
             next_consumer: 0,
@@ -236,7 +239,26 @@ impl Actor for Queue {
             auto_delete: args.auto_delete,
             had_consumer: false,
             policy: args.policy,
-        })
+        };
+
+        // P9: spawn a periodic batch-fsync timer (every 200ms) for durable
+        // queues. 对位 RabbitMQ msg_store persister.
+        if state.backing.is_some() {
+            let sync_ref = timer_ref;
+            tokio::spawn(async move {
+                let mut ticker =
+                    tokio::time::interval(std::time::Duration::from_millis(200));
+                ticker.tick().await; // skip immediate first tick
+                loop {
+                    ticker.tick().await;
+                    if sync_ref.send_message(QueueMessage::Sync).is_err() {
+                        break; // queue actor stopped
+                    }
+                }
+            });
+        }
+
+        Ok(state)
     }
 
     async fn handle(
@@ -397,6 +419,13 @@ impl Actor for Queue {
                         ),
                     });
                 }
+            }
+            QueueMessage::Sync => {
+                // P9: batch-fsync dirty segment files + WAL.
+                if let Some(b) = state.backing.as_mut() {
+                    let _ = b.sync();
+                }
+                let _ = state.broker.read().unwrap().sync_wal();
             }
         }
         Ok(())

@@ -161,7 +161,31 @@ impl MetaWal {
         let mut f = self.open_append()?;
         f.write_all(&buf)?;
         f.flush()?;
-        f.sync_all()?;
+        // No per-op fsync — batch sync runs periodically (P9).
+        Ok(())
+    }
+
+    /// Batch-fsync the WAL file. Called periodically by the broker (P9).
+    pub fn sync(&self) -> std::io::Result<()> {
+        if let Ok(mut f) = OpenOptions::new().write(true).open(&self.path) {
+            let _ = f.sync_all();
+        }
+        Ok(())
+    }
+
+    /// Compact the WAL by rewriting it with only the current live ops (snapshot
+    /// replacement). Prevents unbounded growth from declare/delete cycles.
+    /// 对位: Khepri snapshot compaction. P9: method available; auto-trigger
+    /// (threshold/timer) is a later hardening.
+    pub fn compact(&self, ops: &[MetaOp]) -> std::io::Result<()> {
+        let tmp = self.path.with_extension("wal.tmp");
+        let _ = std::fs::remove_file(&tmp); // clean any stale temp
+        let tmp_wal = MetaWal::new(tmp.clone());
+        for op in ops {
+            tmp_wal.append(op)?;
+        }
+        tmp_wal.sync()?; // fsync the compacted WAL
+        std::fs::rename(&tmp, &self.path)?;
         Ok(())
     }
 

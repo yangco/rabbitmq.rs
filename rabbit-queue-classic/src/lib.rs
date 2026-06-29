@@ -27,6 +27,8 @@ pub trait BackingQueue: Send {
     ) -> std::io::Result<()>;
     fn mark_delivered(&mut self, msg_id: MsgId) -> std::io::Result<()>;
     fn mark_acked(&mut self, msg_id: MsgId) -> std::io::Result<()>;
+    /// Batch-fsync all dirty files (P9 periodic sync).
+    fn sync(&mut self) -> std::io::Result<()>;
 }
 
 /// Messages per segment before rolling to the next segment file.
@@ -57,6 +59,8 @@ pub struct SegmentStore {
     total_counts: HashMap<u32, u32>,
     /// Per segment: messages acked (for whole-segment GC).
     ack_counts: HashMap<u32, u32>,
+    /// Segments with un-fsync'd writes (for batch sync).
+    dirty_segments: std::collections::HashSet<u32>,
 }
 
 impl SegmentStore {
@@ -72,6 +76,7 @@ impl SegmentStore {
             locations: HashMap::new(),
             total_counts: HashMap::new(),
             ack_counts: HashMap::new(),
+            dirty_segments: std::collections::HashSet::new(),
         })
     }
 
@@ -122,7 +127,7 @@ impl SegmentStore {
         msg_file.write_all(&(body.len() as u32).to_be_bytes())?;
         msg_file.write_all(body)?;
         msg_file.flush()?;
-        msg_file.sync_all()?;
+        // No per-publish fsync — batch sync runs periodically (P9).
 
         // Append the .idx entry (state = 0 available).
         let slot = self.seg_entries as u64;
@@ -134,12 +139,13 @@ impl SegmentStore {
         idx_file.write_all(&offset.to_be_bytes())?;
         idx_file.write_all(&[0u8])?; // state available
         idx_file.flush()?;
-        idx_file.sync_all()?;
+        // No per-publish fsync — batch sync runs periodically (P9).
 
         self.locations.insert(msg_id, (seg, slot));
         *self.total_counts.entry(seg).or_insert(0) += 1;
         self.seg_entries += 1;
         self.current_offset += 4 + record_len as u64;
+        self.dirty_segments.insert(seg);
         Ok(())
     }
 
@@ -148,20 +154,38 @@ impl SegmentStore {
         self.locations.len()
     }
 
+    /// Batch-fsync all dirty segment files. Called periodically by the queue
+    /// actor (every ~200ms). 对位 RabbitMQ msg_store persister.
+    pub fn sync(&mut self) -> std::io::Result<()> {
+        let dirty = std::mem::take(&mut self.dirty_segments);
+        for seg in dirty {
+            // Reopen each file to sync_all. (Open-write-close per-op means no
+            // persistent handles; this is slightly wasteful but infrequent.)
+            if let Ok(mut f) = OpenOptions::new().write(true).open(self.msg_path(seg)) {
+                let _ = f.sync_all();
+            }
+            if let Ok(mut f) = OpenOptions::new().write(true).open(self.idx_path(seg)) {
+                let _ = f.sync_all();
+            }
+        }
+        Ok(())
+    }
+
     /// Rewrite the state byte of `msg_id`'s index entry in place.
-    fn set_state(&self, msg_id: MsgId, state: u8) -> std::io::Result<()> {
-        let Some((seg, slot)) = self.locations.get(&msg_id) else {
+    fn set_state(&mut self, msg_id: MsgId, state: u8) -> std::io::Result<()> {
+        let Some((seg, slot)) = self.locations.get(&msg_id).copied() else {
             return Ok(()); // not a persisted message (transient) — nothing to do
         };
         let mut idx = OpenOptions::new()
             .read(true)
             .write(true)
-            .open(self.idx_path(*seg))?;
+            .open(self.idx_path(seg))?;
         // State byte sits at slot*17 + 16.
         idx.seek(SeekFrom::Start(slot * IDX_ENTRY_LEN + 16))?;
         idx.write_all(&[state])?;
         idx.flush()?;
-        idx.sync_all()?;
+        // No per-op fsync — batch sync (P9).
+        self.dirty_segments.insert(seg);
         Ok(())
     }
 
@@ -228,6 +252,7 @@ impl SegmentStore {
             locations: HashMap::new(),
             total_counts: HashMap::new(),
             ack_counts: HashMap::new(),
+            dirty_segments: std::collections::HashSet::new(),
         };
         let mut recovered = Vec::new();
 
@@ -332,6 +357,9 @@ impl BackingQueue for SegmentStore {
     }
     fn mark_acked(&mut self, msg_id: MsgId) -> std::io::Result<()> {
         SegmentStore::mark_acked(self, msg_id)
+    }
+    fn sync(&mut self) -> std::io::Result<()> {
+        SegmentStore::sync(self)
     }
 }
 

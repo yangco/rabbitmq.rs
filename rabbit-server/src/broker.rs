@@ -69,6 +69,14 @@ impl Broker {
         self.meta_wal.as_ref()
     }
 
+    /// Batch-fsync the WAL (P9 periodic sync).
+    pub fn sync_wal(&self) -> std::io::Result<()> {
+        if let Some(wal) = &self.meta_wal {
+            wal.sync()?;
+        }
+        Ok(())
+    }
+
     /// Declare an exchange (client-driven): apply in-memory + append to the WAL
     /// if durable. Recovery uses [`Broker::apply_exchange`] (no WAL).
     pub fn declare_exchange(&mut self, exchange: Exchange) -> std::io::Result<()> {
