@@ -115,6 +115,9 @@ async fn recover_queue(
             name: name.to_string(),
             broker: broker.clone(),
             auto_delete,
+            // Recovered queues get default policy; queue arguments (x-message-ttl
+            // etc.) are not yet persisted to meta.wal — a P6 limitation.
+            policy: Default::default(),
         },
     )
     .await

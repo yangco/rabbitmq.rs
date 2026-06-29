@@ -12,6 +12,7 @@ use ractor::{Actor, ActorProcessingErr, ActorRef};
 use tracing::debug;
 
 use crate::channel::ChannelMessage;
+use crate::queue_policy::{Overflow, QueuePolicy};
 
 /// Server-internal message id (independent of the per-channel delivery_tag).
 pub type MsgId = u64;
@@ -23,6 +24,8 @@ pub struct QueuedMessage {
     pub exchange: String,
     pub routing_key: String,
     pub message: ContentMessage,
+    /// Epoch-millisecond enqueue time (for TTL expiry checks).
+    pub enqueued_at: u64,
 }
 
 /// A message pulled via basic.get, returned to the requesting channel.
@@ -105,6 +108,8 @@ pub struct QueueState {
     auto_delete: bool,
     /// Has the queue ever had a consumer (auto_delete only removes after one).
     had_consumer: bool,
+    /// Queue policy (TTL / DLX / priority / max-length / etc).
+    policy: QueuePolicy,
 }
 
 /// Startup arguments for a queue actor.
@@ -117,6 +122,8 @@ pub struct QueueArgs {
     pub name: String,
     pub broker: crate::broker::SharedBroker,
     pub auto_delete: bool,
+    /// Parsed queue policy (TTL / DLX / priority / max-length / etc).
+    pub policy: QueuePolicy,
 }
 
 /// Queue actor. 对位: rabbit_amqqueue_process.
@@ -165,8 +172,10 @@ impl Queue {
     }
 
     /// Deliver the backlog to eligible consumers, round-robin. 对位: the
-    /// queue's pump respecting per-consumer prefetch credit.
+    /// queue's pump respecting per-consumer prefetch credit. Expires TTL-elapsed
+    /// messages at the front before delivering.
     fn pump(state: &mut QueueState) {
+        expire_ttl(state);
         // No eligible consumer at all → leave the backlog.
         while !state.messages.is_empty() && state.consumers.iter().any(|c| Self::consumer_eligible(state, c)) {
             // Find the next eligible consumer starting from the round-robin cursor.
@@ -210,6 +219,7 @@ impl Actor for Queue {
                     properties: m.properties,
                     body: bytes::Bytes::from(m.body),
                 },
+                enqueued_at: now_ms(),
             });
         }
         Ok(QueueState {
@@ -225,6 +235,7 @@ impl Actor for Queue {
             broker: args.broker,
             auto_delete: args.auto_delete,
             had_consumer: false,
+            policy: args.policy,
         })
     }
 
@@ -254,17 +265,26 @@ impl Actor for Queue {
                 if let Some((chan, seq)) = confirm {
                     let _ = chan.send_message(ChannelMessage::Confirmed(seq));
                 }
+                let priority = message.properties.priority.unwrap_or(0);
                 let qm = QueuedMessage {
                     msg_id,
                     exchange,
                     routing_key,
                     message,
+                    enqueued_at: now_ms(),
                 };
-                if !state.consumers.is_empty() {
-                    state.messages.push_back(qm);
-                    Self::pump(state);
+                // Insert by priority (higher first) if the queue supports priority.
+                if state.policy.max_priority.is_some() {
+                    insert_by_priority(state, qm, priority);
                 } else {
                     state.messages.push_back(qm);
+                }
+                // Enforce max-length: drop-head (or dead-letter) oldest if over.
+                enforce_max_length(state);
+                // Expire any TTL-elapsed messages at the front.
+                expire_ttl(state);
+                if !state.consumers.is_empty() {
+                    Self::pump(state);
                 }
             }
             QueueMessage::AddConsumer(consumer) => {
@@ -330,14 +350,8 @@ impl Actor for Queue {
                 Self::pump(state);
             }
             QueueMessage::Nack { msg_id, requeue } => {
-                // For a dropped message (requeue=false) free its disk slot.
-                if !requeue {
-                    if let Some(b) = state.backing.as_mut() {
-                        let _ = b.mark_acked(msg_id);
-                    }
-                }
                 // Remove from unacked + release prefetch credit.
-                if let Some((tag, qm)) = state.unacked.remove(&msg_id) {
+                if let Some((tag, mut qm)) = state.unacked.remove(&msg_id) {
                     if let Some(tag) = tag {
                         if let Some(v) = state.consumer_unacked.get_mut(&tag) {
                             *v = v.saturating_sub(1);
@@ -345,7 +359,11 @@ impl Actor for Queue {
                     }
                     if requeue {
                         // Put it back at the front of the backlog for re-delivery.
+                        qm.enqueued_at = now_ms(); // reset TTL clock
                         state.messages.push_front(qm);
+                    } else {
+                        // Dead-letter (route to DLX if configured) or drop.
+                        dead_letter(state, qm, "rejected");
                     }
                 }
                 Self::pump(state);
@@ -382,3 +400,110 @@ impl Actor for Queue {
         Ok(())
     }
 }
+
+/// Current time in epoch milliseconds (for TTL). Uses SystemTime since
+/// Instant has no epoch reference.
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Insert into the backlog by priority (higher priority first).
+fn insert_by_priority(state: &mut QueueState, qm: QueuedMessage, priority: u8) {
+    let pos = state
+        .messages
+        .iter()
+        .position(|existing| {
+            let ep = existing.message.properties.priority.unwrap_or(0);
+            ep < priority
+        })
+        .unwrap_or(state.messages.len());
+    state.messages.insert(pos, qm);
+}
+
+/// Drop (or dead-letter) the head message if the queue exceeds max-length.
+fn enforce_max_length(state: &mut QueueState) {
+    if let Some(max) = state.policy.max_length {
+        while (state.messages.len() as u64) > max {
+            if let Some(old) = state.messages.pop_front() {
+                dead_letter(state, old, "maxlen");
+            }
+        }
+    }
+}
+
+/// Expire messages whose per-queue or per-message TTL has elapsed. Scans from
+/// the front (oldest first). Dead-letters or drops expired messages.
+fn expire_ttl(state: &mut QueueState) {
+    let now = now_ms();
+    let queue_ttl = state.policy.message_ttl;
+    loop {
+        let front = state.messages.front();
+        let expired = front.map_or(false, |qm| {
+            // Per-message TTL (expiration shortstr, ms) overrides per-queue.
+            let msg_ttl = qm
+                .message
+                .properties
+                .expiration
+                .as_ref()
+                .and_then(|s| s.parse::<u64>().ok());
+            let ttl = msg_ttl.or(queue_ttl);
+            ttl.map_or(false, |t| now.saturating_sub(qm.enqueued_at) >= t)
+        });
+        if !expired {
+            break;
+        }
+        let qm = state.messages.pop_front().expect("front checked above");
+        dead_letter(state, qm, "expired");
+    }
+}
+
+/// Route a dead-lettered message to the DLX (if configured) or drop it.
+/// 对位 rabbit_dead_letter. Adds `x-death` table to the message headers.
+fn dead_letter(state: &mut QueueState, qm: QueuedMessage, reason: &str) {
+    let Some(dlx) = state.policy.dlx_exchange.clone() else {
+        // No DLX → just drop (and free disk if durable).
+        if let Some(b) = state.backing.as_mut() {
+            let _ = b.mark_acked(qm.msg_id);
+        }
+        return;
+    };
+    let routing_key = state
+        .policy
+        .dlx_routing_key
+        .clone()
+        .unwrap_or_else(|| qm.routing_key.clone());
+    // Build x-death headers.
+    let mut headers = qm.message.properties.headers.clone().unwrap_or_default();
+    let mut x_death = amqp_codec::domain::FieldTable::new();
+    x_death.push("queue", amqp_codec::domain::FieldValue::LongString(state.name.as_bytes().to_vec()));
+    x_death.push("reason", amqp_codec::domain::FieldValue::LongString(reason.as_bytes().to_vec()));
+    x_death.push("exchange", amqp_codec::domain::FieldValue::LongString(qm.exchange.as_bytes().to_vec()));
+    x_death.push("routing-keys", amqp_codec::domain::FieldValue::LongString(qm.routing_key.as_bytes().to_vec()));
+    x_death.push("time", amqp_codec::domain::FieldValue::Timestamp(now_ms()));
+    headers.push("x-death", amqp_codec::domain::FieldValue::Table(x_death));
+
+    let mut msg = qm.message.clone();
+    msg.properties.headers = Some(headers);
+    // Route to the DLX via the broker.
+    let targets = {
+        let broker = state.broker.read().unwrap();
+        broker.route_actors_with_headers(&dlx, &routing_key, msg.properties.headers.as_ref().unwrap_or(&Default::default()))
+    };
+    for q in targets {
+        let _ = q.send_message(QueueMessage::Publish {
+            exchange: dlx.clone(),
+            routing_key: routing_key.clone(),
+            message: msg.clone(),
+            confirm: None,
+        });
+    }
+    // Free the dead-lettered message's disk slot.
+    if let Some(b) = state.backing.as_mut() {
+        let _ = b.mark_acked(qm.msg_id);
+    }
+}
+
+

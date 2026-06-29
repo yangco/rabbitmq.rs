@@ -149,6 +149,7 @@ impl Channel {
                 durable,
                 exclusive,
                 auto_delete,
+                arguments,
                 ..
             }) => {
                 // passive: assert existence, no creation.
@@ -228,6 +229,7 @@ impl Channel {
                         name: name.clone(),
                         broker: state.broker.clone(),
                         auto_delete,
+                        policy: crate::queue_policy::QueuePolicy::parse(&arguments),
                     },
                 )
                 .await
