@@ -65,6 +65,8 @@ pub struct ChannelArgs {
     pub channel: u16,
     pub writer: ActorRef<WriterMessage>,
     pub broker: SharedBroker,
+    /// Optional Raft handle for cluster metadata replication.
+    pub raft: Option<rabbit_cluster::Raft>,
 }
 
 /// Server-generated consumer-tag sequence (per broker process).
@@ -93,6 +95,10 @@ pub struct ChannelState {
     /// Per-consumer prefetch from the last basic.qos (0 = unlimited). 对位
     /// basic.qos global=false.
     prefetch_count: u16,
+    /// Optional Raft handle for cluster metadata replication (P11).
+    /// When Some, metadata writes go through raft.client_write() instead of
+    /// direct broker mutation.
+    raft: Option<rabbit_cluster::Raft>,
 }
 
 /// Channel actor. 对位: rabbit_channel process.
@@ -134,6 +140,11 @@ impl Channel {
                 exchange, type_, durable, ..
             }) => {
                 let et = parse_exchange_type(&type_).unwrap_or(ExchangeType::Direct);
+                if let Some(raft) = &state.raft {
+                    let _ = raft.client_write(rabbit_cluster::MetaRequest::DeclareExchange {
+                        name: exchange.clone(), exchange_type: type_.clone(), durable,
+                    }).await;
+                }
                 if let Err(e) = state.broker.write().unwrap().declare_exchange(Exchange {
                     name: exchange,
                     exchange_type: et,
@@ -255,6 +266,12 @@ impl Channel {
                         return;
                     }
                 };
+                if let Some(raft) = &state.raft {
+                    let _ = raft.client_write(rabbit_cluster::MetaRequest::DeclareQueue {
+                        name: name.clone(), durable, exclusive, auto_delete,
+                        primary_node: 0, // P11: this node's id (T4 will set properly)
+                    }).await;
+                }
                 if let Err(e) = state.broker.write().unwrap().declare_queue(
                     QueueMeta {
                         name: name.clone(),
@@ -281,6 +298,11 @@ impl Channel {
             AmqpMethod::QueueBind(QueueBindArgs {
                 queue, exchange, routing_key, arguments, ..
             }) => {
+                if let Some(raft) = &state.raft {
+                    let _ = raft.client_write(rabbit_cluster::MetaRequest::Bind {
+                        queue: queue.clone(), exchange: exchange.clone(), routing_key: routing_key.clone(),
+                    }).await;
+                }
                 if let Err(e) = state
                     .broker
                     .write()
@@ -503,6 +525,11 @@ impl Channel {
             // Exchange.Delete — remove exchange + its bindings.
             AmqpMethod::ExchangeDelete(args) => {
                 let amqp_codec::generated::ExchangeDeleteArgs { exchange, .. } = args;
+                if let Some(raft) = &state.raft {
+                    let _ = raft.client_write(rabbit_cluster::MetaRequest::DeleteExchange {
+                        name: exchange.clone(),
+                    }).await;
+                }
                 if let Err(e) = state.broker.write().unwrap().delete_exchange(&exchange) {
                     warn!(error = ?e, "exchange delete persist failed");
                 }
@@ -511,6 +538,11 @@ impl Channel {
             // QueueUnbind — remove a single binding.
             AmqpMethod::QueueUnbind(args) => {
                 let amqp_codec::generated::QueueUnbindArgs { queue, exchange, routing_key, .. } = args;
+                if let Some(raft) = &state.raft {
+                    let _ = raft.client_write(rabbit_cluster::MetaRequest::Unbind {
+                        queue: queue.clone(), exchange: exchange.clone(), routing_key: routing_key.clone(),
+                    }).await;
+                }
                 state.broker.write().unwrap().unbind(&queue, &exchange, &routing_key);
                 write_method(state, AmqpMethod::QueueUnbindOk);
             }
@@ -582,6 +614,7 @@ impl Actor for Channel {
             next_publish_seq: 1,
             unconfirmed: HashMap::new(),
             prefetch_count: 0,
+            raft: args.raft,
         })
     }
 

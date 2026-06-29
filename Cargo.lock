@@ -1093,6 +1093,7 @@ dependencies = [
  "amqp-codec",
  "axum",
  "bytes",
+ "rabbit-cluster",
  "rabbit-core",
  "rabbit-queue-classic",
  "rabbitmq-common",

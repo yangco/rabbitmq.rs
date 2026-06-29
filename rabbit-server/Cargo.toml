@@ -11,6 +11,7 @@ rabbitmq-common = { path = "../rabbitmq-common" }
 amqp-codec = { path = "../amqp-codec" }
 rabbit-core = { path = "../rabbit-core" }
 rabbit-queue-classic = { path = "../rabbit-queue-classic" }
+rabbit-cluster = { path = "../rabbit-cluster" }
 ractor.workspace = true
 tokio.workspace = true
 tracing.workspace = true

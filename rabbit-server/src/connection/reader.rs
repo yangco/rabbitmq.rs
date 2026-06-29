@@ -352,6 +352,7 @@ impl ConnectionReader {
                     channel,
                     writer: state.writer.clone(),
                     broker: state.broker.clone(),
+                    raft: None, // P11 T4: cluster Raft handle wired here
                 },
             )
             .await?;
