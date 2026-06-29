@@ -50,15 +50,19 @@ pub struct Consumer {
     pub channel: ActorRef<ChannelMessage>,
     pub consumer_tag: String,
     pub no_ack: bool,
+    /// Per-consumer prefetch limit (0 = unlimited). 对位 basic.qos global=false.
+    pub prefetch: u16,
 }
 
 /// Messages handled by the queue actor.
 pub enum QueueMessage {
-    /// Enqueue a message (routed from a publish).
+    /// Enqueue a message (routed from a publish). `confirm` carries the
+    /// publisher-confirm handle (channel + publish seq) when confirms are on.
     Publish {
         exchange: String,
         routing_key: String,
         message: ContentMessage,
+        confirm: Option<(ActorRef<ChannelMessage>, u64)>,
     },
     /// Register a consumer; backlog is flushed to it.
     AddConsumer(Consumer),
@@ -78,8 +82,10 @@ pub struct QueueState {
     pub consumers: Vec<Consumer>,
     /// Round-robin cursor into `consumers`.
     pub next_consumer: usize,
-    /// msg_id -> unacked message (manual-ack deliveries awaiting basic.ack).
-    pub unacked: HashMap<MsgId, QueuedMessage>,
+    /// msg_id -> (owning consumer tag, unacked message). `None` tag = basic.get.
+    pub unacked: HashMap<MsgId, (Option<String>, QueuedMessage)>,
+    /// consumer_tag -> outstanding unacked deliveries (for per-consumer prefetch).
+    pub consumer_unacked: HashMap<String, u32>,
     pub next_msg_id: MsgId,
     /// This queue's own actor ref (for embedding in delivery / get replies).
     pub myself: ActorRef<QueueMessage>,
@@ -114,13 +120,24 @@ impl Queue {
         state.next_msg_id
     }
 
+    /// Can this consumer accept another manual-ack delivery (prefetch gate)?
+    /// auto-ack consumers (no_ack) are always eligible; prefetch=0 = unlimited.
+    fn consumer_eligible(state: &QueueState, c: &Consumer) -> bool {
+        if c.no_ack || c.prefetch == 0 {
+            return true;
+        }
+        let outstanding = state.consumer_unacked.get(&c.consumer_tag).copied().unwrap_or(0);
+        (outstanding as u16) < c.prefetch
+    }
+
     /// Deliver `qm` to consumer `idx`; track unacked if manual-ack.
     fn deliver_to(state: &mut QueueState, idx: usize, qm: QueuedMessage) {
         let consumer = state.consumers[idx].clone();
         let msg_id = qm.msg_id;
         let no_ack = consumer.no_ack;
+        let ctag = consumer.consumer_tag.clone();
         let deliver = ChannelMessage::Deliver {
-            consumer_tag: consumer.consumer_tag,
+            consumer_tag: ctag.clone(),
             msg_id,
             no_ack,
             queue: state.myself.clone(),
@@ -133,16 +150,29 @@ impl Queue {
             if let Some(b) = state.backing.as_mut() {
                 let _ = b.mark_delivered(msg_id);
             }
-            state.unacked.insert(msg_id, qm);
+            *state.consumer_unacked.entry(ctag.clone()).or_insert(0) += 1;
+            state.unacked.insert(msg_id, (Some(ctag), qm));
         }
         let _ = consumer.channel.send_message(deliver);
     }
 
-    /// Deliver the backlog to available consumers, round-robin.
+    /// Deliver the backlog to eligible consumers, round-robin. 对位: the
+    /// queue's pump respecting per-consumer prefetch credit.
     fn pump(state: &mut QueueState) {
-        while !state.messages.is_empty() && !state.consumers.is_empty() {
-            let idx = state.next_consumer % state.consumers.len();
-            state.next_consumer = state.next_consumer.wrapping_add(1);
+        // No eligible consumer at all → leave the backlog.
+        while !state.messages.is_empty() && state.consumers.iter().any(|c| Self::consumer_eligible(state, c)) {
+            // Find the next eligible consumer starting from the round-robin cursor.
+            let n = state.consumers.len();
+            let mut picked: Option<usize> = None;
+            for off in 0..n {
+                let idx = (state.next_consumer + off) % n;
+                if Self::consumer_eligible(state, &state.consumers[idx]) {
+                    picked = Some(idx);
+                    state.next_consumer = idx + 1;
+                    break;
+                }
+            }
+            let Some(idx) = picked else { break };
             let qm = state.messages.pop_front().expect("non-empty checked above");
             Self::deliver_to(state, idx, qm);
         }
@@ -179,6 +209,7 @@ impl Actor for Queue {
             consumers: Vec::new(),
             next_consumer: 0,
             unacked: HashMap::new(),
+            consumer_unacked: HashMap::new(),
             next_msg_id: max_id,
             myself,
             backing: args.backing,
@@ -200,6 +231,7 @@ impl Actor for Queue {
                 exchange,
                 routing_key,
                 message,
+                confirm,
             } => {
                 let msg_id = Self::alloc_msg_id(state);
                 // Persist if persistent (delivery_mode==2) and durable-backed.
@@ -209,18 +241,22 @@ impl Actor for Queue {
                         let _ = b.append(msg_id, &message.properties, &message.body);
                     }
                 }
+                // Publisher confirm: reply after the message is durably stored
+                // (or accepted, for transient/non-durable). 对位 send_or_record_confirm.
+                if let Some((chan, seq)) = confirm {
+                    let _ = chan.send_message(ChannelMessage::Confirmed(seq));
+                }
                 let qm = QueuedMessage {
                     msg_id,
                     exchange,
                     routing_key,
                     message,
                 };
-                if state.consumers.is_empty() {
+                if !state.consumers.is_empty() {
                     state.messages.push_back(qm);
+                    Self::pump(state);
                 } else {
-                    let idx = state.next_consumer % state.consumers.len();
-                    state.next_consumer = state.next_consumer.wrapping_add(1);
-                    Self::deliver_to(state, idx, qm);
+                    state.messages.push_back(qm);
                 }
             }
             QueueMessage::AddConsumer(consumer) => {
@@ -259,7 +295,7 @@ impl Actor for Queue {
                         message_count: remaining,
                     };
                     if !no_ack {
-                        state.unacked.insert(qm.msg_id, qm);
+                        state.unacked.insert(qm.msg_id, (None, qm));
                     }
                     got
                 });
@@ -272,7 +308,14 @@ impl Actor for Queue {
                 if let Some(b) = state.backing.as_mut() {
                     let _ = b.mark_acked(msg_id);
                 }
-                state.unacked.remove(&msg_id);
+                // Release the consumer's prefetch credit (if it was a push delivery).
+                if let Some((Some(tag), _)) = state.unacked.remove(&msg_id) {
+                    if let Some(v) = state.consumer_unacked.get_mut(&tag) {
+                        *v = v.saturating_sub(1);
+                    }
+                }
+                // A freed credit may let a pending backlog message through.
+                Self::pump(state);
             }
         }
         Ok(())

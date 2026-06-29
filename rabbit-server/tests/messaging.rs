@@ -535,3 +535,134 @@ async fn basic_get_pulls_and_then_empty() {
         }
     ));
 }
+
+#[tokio::test]
+async fn publisher_confirms_acks_each_publish() {
+    let addr = spawn_broker().await;
+    let mut c = AmqpClient::connect_and_handshake(&addr).await;
+    declare_exchange(&mut c, "cx", ExchangeType::Direct).await;
+    declare_queue(&mut c, "cq").await;
+    bind(&mut c, "cq", "cx", "rk").await;
+
+    // confirm.select -> ConfirmSelectOk.
+    c.send_frame(&Frame::Method {
+        channel: 1,
+        method: AmqpMethod::ConfirmSelect(amqp_codec::generated::ConfirmSelectArgs {
+            nowait: false,
+        }),
+    })
+    .await;
+    let sel = c.recv_frame().await;
+    assert!(matches!(
+        sel,
+        Frame::Method {
+            method: AmqpMethod::ConfirmSelectOk,
+            ..
+        }
+    ));
+
+    // Publish 3 messages; expect 3 basic.ack frames with delivery_tag 1,2,3.
+    c.publish("cx", "rk", b"m1").await;
+    c.publish("cx", "rk", b"m2").await;
+    c.publish("cx", "rk", b"m3").await;
+    for expected in 1u64..=3 {
+        let ack = c.recv_frame().await;
+        let tag = match ack {
+            Frame::Method {
+                method: AmqpMethod::BasicAck(a),
+                ..
+            } => a.delivery_tag,
+            other => panic!("expected BasicAck #{expected}, got {other:?}"),
+        };
+        assert_eq!(tag, expected);
+    }
+}
+
+#[tokio::test]
+async fn prefetch_one_limits_unacked() {
+    let addr = spawn_broker().await;
+    let mut c = AmqpClient::connect_and_handshake(&addr).await;
+    declare_queue(&mut c, "pq").await;
+
+    // basic.qos(prefetch=1, global=false).
+    c.send_frame(&Frame::Method {
+        channel: 1,
+        method: AmqpMethod::BasicQos(amqp_codec::generated::BasicQosArgs {
+            prefetch_size: 0,
+            prefetch_count: 1,
+            global: false,
+        }),
+    })
+    .await;
+    let qos_ok = c.recv_frame().await;
+    assert!(matches!(
+        qos_ok,
+        Frame::Method {
+            method: AmqpMethod::BasicQosOk,
+            ..
+        }
+    ));
+
+    // Consume manual-ack.
+    c.send_frame(&Frame::Method {
+        channel: 1,
+        method: AmqpMethod::BasicConsume(BasicConsumeArgs {
+            ticket: 0,
+            queue: "pq".into(),
+            consumer_tag: String::new(),
+            no_local: false,
+            no_ack: false,
+            exclusive: false,
+            nowait: false,
+            arguments: Default::default(),
+        }),
+    })
+    .await;
+    let _ = c.recv_frame().await; // ConsumeOk
+
+    // Publish 2; only 1 should arrive (prefetch=1).
+    c.publish("", "pq", b"first").await;
+    c.publish("", "pq", b"second").await;
+
+    let d1 = c.recv_frame().await; // basic.deliver for "first"
+    let tag1 = match d1 {
+        Frame::Method {
+            method: AmqpMethod::BasicDeliver(a),
+            ..
+        } => a.delivery_tag,
+        other => panic!("expected first Deliver, got {other:?}"),
+    };
+    let _ = c.recv_frame().await; // header
+    let body1 = c.recv_frame().await; // body
+    let b1 = match body1 { Frame::Body { data, .. } => data, _ => panic!("body1") };
+    assert_eq!(b1.as_ref(), b"first");
+
+    // The second must NOT arrive yet (prefetch=1, one unacked). Verify by
+    // asserting a short window has no data, then ack and expect the second.
+    tokio::time::timeout(
+        std::time::Duration::from_millis(300),
+        future_recv(&mut c),
+    )
+    .await
+    .expect_err("second delivery should not arrive before ack");
+
+    // Ack the first; the second should now arrive.
+    c.send_frame(&Frame::Method {
+        channel: 1,
+        method: AmqpMethod::BasicAck(BasicAckArgs {
+            delivery_tag: tag1,
+            multiple: false,
+        }),
+    })
+    .await;
+    let _d2 = c.recv_frame().await; // basic.deliver for "second"
+    let _ = c.recv_frame().await; // header
+    let body2 = c.recv_frame().await; // body
+    let b2 = match body2 { Frame::Body { data, .. } => data, _ => panic!("body2") };
+    assert_eq!(b2.as_ref(), b"second");
+}
+
+async fn future_recv(c: &mut AmqpClient) {
+    // Reads one frame; used only inside a timeout to assert nothing arrives.
+    let _ = c.recv_frame().await;
+}

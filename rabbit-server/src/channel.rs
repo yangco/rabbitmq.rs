@@ -50,6 +50,8 @@ pub enum ChannelMessage {
     },
     /// Reply to a basic.get from a queue actor.
     GetResponse(GetResponse),
+    /// A queue actor confirmed a publish's persistence (publisher confirms).
+    Confirmed(u64),
     /// Force-stop the channel (e.g. connection closing).
     Close,
 }
@@ -79,6 +81,14 @@ pub struct ChannelState {
     consumers: HashMap<String, ActorRef<QueueMessage>>,
     /// Queues this channel declared as exclusive (torn down on channel close).
     exclusive_queues: Vec<String>,
+    /// Publisher confirms (对位 rabbit_channel confirm_enabled/publish_seqno/unconfirmed).
+    confirm_mode: bool,
+    next_publish_seq: u64,
+    /// publish seq -> remaining target-queue confirm count.
+    unconfirmed: HashMap<u64, u32>,
+    /// Per-consumer prefetch from the last basic.qos (0 = unlimited). 对位
+    /// basic.qos global=false.
+    prefetch_count: u16,
 }
 
 /// Channel actor. 对位: rabbit_channel process.
@@ -282,6 +292,7 @@ impl Channel {
                     channel: myself.clone(),
                     consumer_tag: ctag.clone(),
                     no_ack,
+                    prefetch: state.prefetch_count,
                 }));
                 state.consumers.insert(ctag.clone(), queue_actor);
                 write_method(
@@ -328,8 +339,28 @@ impl Channel {
                     let _ = q.send_message(QueueMessage::Ack(msg_id));
                 }
             }
+            AmqpMethod::ConfirmSelect(_) => {
+                // Enable publisher confirms. publish_seqno is 1-based (对位
+                // rabbit_channel publish_seqno = 1).
+                state.confirm_mode = true;
+                state.next_publish_seq = 1;
+                state.unconfirmed.clear();
+                write_method(state, AmqpMethod::ConfirmSelectOk);
+            }
+            AmqpMethod::BasicQos(amqp_codec::generated::BasicQosArgs {
+                prefetch_count,
+                global,
+                ..
+            }) => {
+                // Per-consumer prefetch (global=false). global=true is accepted
+                // but applied per-consumer — per-channel credit flow-control is
+                // a later hardening (see P5 spec, documented limitation).
+                state.prefetch_count = prefetch_count;
+                let _ = global;
+                write_method(state, AmqpMethod::BasicQosOk);
+            }
             other => {
-                debug!(method = ?other, "channel method not implemented in P2");
+                debug!(method = ?other, "channel method not implemented");
             }
         }
     }
@@ -355,6 +386,10 @@ impl Actor for Channel {
             unacked: HashMap::new(),
             consumers: HashMap::new(),
             exclusive_queues: Vec::new(),
+            confirm_mode: false,
+            next_publish_seq: 1,
+            unconfirmed: HashMap::new(),
+            prefetch_count: 0,
         })
     }
 
@@ -370,12 +405,12 @@ impl Actor for Channel {
             }
             ChannelMessage::ContentHeader { body_size, properties } => {
                 if let Some(a) = state.assembler.on_header(properties, body_size, state.frame_max as u64) {
-                    route_and_publish(state, a.exchange, a.routing_key, a.message);
+                    route_and_publish(state, myself.clone(), a.exchange, a.routing_key, a.message);
                 }
             }
             ChannelMessage::ContentBody(chunk) => {
                 if let Some(a) = state.assembler.on_body(&chunk) {
-                    route_and_publish(state, a.exchange, a.routing_key, a.message);
+                    route_and_publish(state, myself.clone(), a.exchange, a.routing_key, a.message);
                 }
             }
             ChannelMessage::Deliver {
@@ -417,6 +452,23 @@ impl Actor for Channel {
                     );
                 }
             }
+            ChannelMessage::Confirmed(seq) => {
+                // A target queue persisted/accepted a publish. Decrement its
+                // outstanding count; when all targets confirm, send basic.ack.
+                if let Some(remaining) = state.unconfirmed.get_mut(&seq) {
+                    *remaining = remaining.saturating_sub(1);
+                    if *remaining == 0 {
+                        state.unconfirmed.remove(&seq);
+                        write_method(
+                            state,
+                            AmqpMethod::BasicAck(BasicAckArgs {
+                                delivery_tag: seq,
+                                multiple: false,
+                            }),
+                        );
+                    }
+                }
+            }
             ChannelMessage::Close => {
                 // Tear down exclusive queues owned by this channel (对位
                 // rabbit_amqqueue: exclusive queues die with their connection).
@@ -438,6 +490,7 @@ impl Actor for Channel {
 
 fn route_and_publish(
     state: &mut ChannelState,
+    myself: ActorRef<ChannelMessage>,
     exchange: String,
     routing_key: String,
     message: amqp_codec::ContentMessage,
@@ -452,11 +505,36 @@ fn route_and_publish(
             .unwrap_or_default();
         broker.route_actors_with_headers(&exchange, &routing_key, &headers)
     };
+    // Publisher confirms: assign a seq, track how many target queues must
+    // confirm. 0 targets (unroutable, non-mandatory) → ack immediately.
+    let confirm_seq = if state.confirm_mode {
+        let seq = state.next_publish_seq;
+        state.next_publish_seq += 1;
+        Some(seq)
+    } else {
+        None
+    };
+    let n = actors.len() as u32;
+    if let Some(seq) = confirm_seq {
+        if n == 0 {
+            write_method(
+                state,
+                AmqpMethod::BasicAck(BasicAckArgs {
+                    delivery_tag: seq,
+                    multiple: false,
+                }),
+            );
+        } else {
+            state.unconfirmed.insert(seq, n);
+        }
+    }
     for q in actors {
+        let confirm = confirm_seq.map(|s| (myself.clone(), s));
         let _ = q.send_message(QueueMessage::Publish {
             exchange: exchange.clone(),
             routing_key: routing_key.clone(),
             message: message.clone(),
+            confirm,
         });
     }
 }
