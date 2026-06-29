@@ -4,6 +4,8 @@
 
 #![allow(dead_code)]
 
+pub mod network;
+
 use std::collections::BTreeMap;
 use std::io::Cursor;
 use std::ops::RangeBounds;
