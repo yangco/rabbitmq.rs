@@ -17,6 +17,9 @@ tracing.workspace = true
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 thiserror.workspace = true
 bytes.workspace = true
+serde.workspace = true
+serde_json = "1"
+axum.workspace = true
 
 [dev-dependencies]
 tempfile = "3"

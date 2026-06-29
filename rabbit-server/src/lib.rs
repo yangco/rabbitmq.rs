@@ -8,6 +8,7 @@ pub mod broker;
 pub mod channel;
 pub mod connection;
 pub mod content;
+pub mod management;
 pub mod node_sup;
 pub mod queue;
 pub mod queue_policy;

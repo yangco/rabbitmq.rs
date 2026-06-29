@@ -51,6 +51,15 @@ impl Actor for NodeSup {
             error!(error = ?e, "recovery failed");
             ActorProcessingErr::from(e)
         })?;
+
+        // Spawn the management HTTP API alongside the AMQP listener.
+        let mgmt_bind = std::env::var("RABBITMQ_RS_MGMT_BIND")
+            .unwrap_or_else(|_| crate::management::DEFAULT_MGMT_BIND.to_string());
+        let mgmt_broker = broker.clone();
+        tokio::spawn(async move {
+            crate::management::serve_management(&mgmt_bind, mgmt_broker).await;
+        });
+
         let sup = myself.clone();
         tokio::spawn(async move {
             run_accept_loop(sup, bind, broker).await;

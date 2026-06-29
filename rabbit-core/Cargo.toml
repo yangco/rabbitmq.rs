@@ -9,6 +9,7 @@ description = "Core broker logic: exchanges, routing, message model, channel act
 [dependencies]
 rabbitmq-common = { path = "../rabbitmq-common" }
 amqp-codec = { path = "../amqp-codec" }
+serde.workspace = true
 ractor.workspace = true
 tokio.workspace = true
 tracing.workspace = true
