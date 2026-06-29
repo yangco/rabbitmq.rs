@@ -152,14 +152,16 @@ RabbitNodeSup
 ### P5 — publisher confirms 与 basic.qos
 **目标**：完整 MVP 能力，满足验收标准。
 
-- [ ] P5.1 `confirm.select` + publisher confirm 机制（消息落盘后回 confirm）
-- [ ] P5.2 `basic.qos` prefetch 限流（per-channel / per-consumer）
-- [ ] P5.3 集成测试：pika confirm + prefetch 用例
-- [ ] P5.4 MVP 端到端验收（见下）
+- [x] P5.1 `confirm.select` + publisher confirm（落盘后回 confirm：队列 append 后回 Confirmed(seq)，channel 归零发 basic.ack；1-based publish_seq，对位 rabbit_channel/rabbit_confirms）
+- [x] P5.2 `basic.qos` prefetch 限流（per-consumer，global=false；queue 跟踪 consumer_unacked，pump 限流，ack 释放）
+- [x] P5.3 集成测试：confirm 序列 1/2/3 + prefetch=1 限流释放（确定性）+ pika confirm/prefetch 冒烟
+- [x] P5.4 MVP 端到端验收
 
-**验收**：pika 全流程——连接 → 声明 4 种交换机 + durable 队列 → 绑定 → 发布 persistent → ack+prefetch 消费 → 收到 confirm → 重启后消息可消费。
+**验收**：pika 全流程通过——confirm.select → publish → basic.ack；basic.qos(prefetch=1) → 限流消费。`cargo test --workspace` 86 测试全绿。
 
-**对位参考**：`rabbit_channel.erl`（confirm/select、qos 处理）、`rabbit_confirms.erl`。
+**P5 已完成（2026-06-29）**。代码评审（opus 子代理）发现 1 Critical 已修：C1（CancelConsumer 不 pump 致 prefetch 饱和消费者取消后积压滞留）；另修 I2（Close 清 unconfirmed 防队列中途死亡楔死 confirm）、I3（重复 confirm.select 回 406 PRECONDITION_FAILED）、M4（裁剪未实现 capability 广告，保留 pika 所需 publisher_confirms+basic.nack）。
+
+**P5 范围裁剪（诚实标注）**：basic.qos global=true per-channel（跨队列信用流控，接受但按 per-consumer）、confirms multiple=true 批量、negative confirms（nack/return）、mandatory/basic.return、prefetch_size。
 
 ---
 
@@ -172,6 +174,20 @@ RabbitNodeSup
 - **单元测试**：每 crate，重点 codec、路由匹配、消息存储。
 - **集成测试**：起 Rust broker，真实 pika 端到端（declare/publish/consume/ack/confirm/restart-recover）。
 - **回归基准**：保留 AMQP 0-9-1 典型交互帧序列作兼容性回归集。
+
+## ✅ MVP 完成（2026-06-29）
+
+P0–P5 全部完成。**MVP 验收标准达成**：
+
+- 连接 AMQP 0-9-1（pika 1.4.1 握手 + 通道）✓
+- 声明 direct/fanout/topic/headers 四种交换机 + durable 队列 + 绑定 ✓
+- 发布 persistent 消息 → ack + prefetch 消费 ✓
+- 收到 publisher confirm（落盘后回 basic.ack）✓
+- broker 重启后持久消息仍可消费（分段存储 + 恢复）✓
+
+**测试**：`cargo test --workspace` 86 测试全绿（18 codec + 12 core + 12 queue-classic + 26 server lib + 3 handshake + 8 messaging + 7 persistence）；4 个 pika 真实客户端冒烟（握手/收发/持久化重启/confirms+prefetch）全 PASS。
+
+**规模**：6 个 crate（rabbitmq-common / amqp-codec / amqp-codec-gen / rabbit-core / rabbit-queue-classic / rabbit-server），对位 Erlang rabbit + rabbit_common + rabbitmq_codegen + rabbit_classic_queue*。
 
 ## 后续子项目（不在 MVP 内）
 
