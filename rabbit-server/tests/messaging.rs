@@ -782,3 +782,157 @@ async fn exclusive_conflict_returns_405() {
     let reply = c.recv_frame().await;
     assert!(matches!(reply, Frame::Method { method: AmqpMethod::ChannelClose(_), .. }));
 }
+
+// ---- P6: advanced queue features ----
+
+async fn declare_queue_args(c: &mut AmqpClient, queue: &str, args: &[(&str, FieldValue)]) {
+    let mut ft = amqp_codec::domain::FieldTable::new();
+    for (k, v) in args { ft.push(*k, v.clone()); }
+    c.send_frame(&Frame::Method {
+        channel: 1,
+        method: AmqpMethod::QueueDeclare(QueueDeclareArgs {
+            ticket: 0, queue: queue.into(), passive: false, durable: false,
+            exclusive: false, auto_delete: false, nowait: false, arguments: ft,
+        }),
+    }).await;
+    let _ = c.recv_frame().await;
+}
+
+use amqp_codec::domain::FieldValue;
+
+#[tokio::test]
+async fn priority_queue_delivers_higher_first() {
+    let addr = spawn_broker().await;
+    let mut c = AmqpClient::connect_and_handshake(&addr).await;
+    // Declare a priority queue with max-priority=10.
+    declare_queue_args(&mut c, "pq3", &[
+        ("x-max-priority", FieldValue::UnsignedByte(10)),
+    ]).await;
+    // Publish 3 messages with different priorities (low first).
+    let mut p_low = amqp_codec::generated::BasicProperties::default();
+    p_low.priority = Some(1);
+    c.publish_with_props("", "pq3", b"low", p_low).await;
+    let mut p_high = amqp_codec::generated::BasicProperties::default();
+    p_high.priority = Some(9);
+    c.publish_with_props("", "pq3", b"high", p_high).await;
+    let mut p_mid = amqp_codec::generated::BasicProperties::default();
+    p_mid.priority = Some(5);
+    c.publish_with_props("", "pq3", b"mid", p_mid).await;
+    // Consume no_ack and check order: high(9) → mid(5) → low(1).
+    c.send_frame(&Frame::Method {
+        channel: 1,
+        method: AmqpMethod::BasicConsume(BasicConsumeArgs {
+            ticket: 0, queue: "pq3".into(), consumer_tag: String::new(),
+            no_local: false, no_ack: true, exclusive: false, nowait: false,
+            arguments: Default::default(),
+        }),
+    }).await;
+    let _ = c.recv_frame().await; // ConsumeOk
+    for expected in [b"high" as &[u8], b"mid" as &[u8], b"low" as &[u8]] {
+        let _ = c.recv_frame().await; // deliver
+        let _ = c.recv_frame().await; // header
+        let body = c.recv_frame().await;
+        let data = match body { Frame::Body { data, .. } => data, _ => panic!("expected body") };
+        assert_eq!(data.as_ref(), expected);
+    }
+}
+
+#[tokio::test]
+async fn max_length_drops_head() {
+    let addr = spawn_broker().await;
+    let mut c = AmqpClient::connect_and_handshake(&addr).await;
+    declare_queue_args(&mut c, "mlq", &[
+        ("x-max-length", FieldValue::UnsignedInt(2)),
+    ]).await;
+    // Publish 3; only the last 2 should survive (drop-head).
+    c.publish("", "mlq", b"first").await;
+    c.publish("", "mlq", b"second").await;
+    c.publish("", "mlq", b"third").await;
+    // basic.get three times: third, second, then empty (first was dropped).
+    for expected in [b"second" as &[u8], b"third" as &[u8]] {
+        c.send_frame(&Frame::Method {
+            channel: 1,
+            method: AmqpMethod::BasicGet(amqp_codec::generated::BasicGetArgs {
+                ticket: 0, queue: "mlq".into(), no_ack: true,
+            }),
+        }).await;
+        let ok = c.recv_frame().await;
+        assert!(matches!(ok, Frame::Method { method: AmqpMethod::BasicGetOk(_), .. }));
+        let _ = c.recv_frame().await; // header
+        let body = c.recv_frame().await;
+        let data = match body { Frame::Body { data, .. } => data, _ => panic!("expected body") };
+        assert_eq!(data.as_ref(), expected);
+    }
+    // Third get → empty.
+    c.send_frame(&Frame::Method {
+        channel: 1,
+        method: AmqpMethod::BasicGet(amqp_codec::generated::BasicGetArgs {
+            ticket: 0, queue: "mlq".into(), no_ack: true,
+        }),
+    }).await;
+    let empty = c.recv_frame().await;
+    assert!(matches!(empty, Frame::Method { method: AmqpMethod::BasicGetEmpty(_), .. }));
+}
+
+#[tokio::test]
+async fn ttl_expires_message() {
+    let addr = spawn_broker().await;
+    let mut c = AmqpClient::connect_and_handshake(&addr).await;
+    // x-message-ttl = 100ms.
+    declare_queue_args(&mut c, "ttlq", &[
+        ("x-message-ttl", FieldValue::UnsignedInt(100)),
+    ]).await;
+    c.publish("", "ttlq", b"expires-soon").await;
+    // Wait for TTL to elapse.
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    // Trigger a pump/expire by publishing another (or basic.get).
+    c.send_frame(&Frame::Method {
+        channel: 1,
+        method: AmqpMethod::BasicGet(amqp_codec::generated::BasicGetArgs {
+            ticket: 0, queue: "ttlq".into(), no_ack: true,
+        }),
+    }).await;
+    let reply = c.recv_frame().await;
+    assert!(matches!(reply, Frame::Method { method: AmqpMethod::BasicGetEmpty(_), .. }),
+        "expired message should not be delivered");
+}
+
+#[tokio::test]
+async fn dead_letter_routes_expired_message() {
+    let addr = spawn_broker().await;
+    let mut c = AmqpClient::connect_and_handshake(&addr).await;
+    // Declare DLX (a direct exchange) + a DLQ bound to it.
+    declare_exchange(&mut c, "dlx", ExchangeType::Direct).await;
+    declare_queue(&mut c, "dlq").await;
+    bind(&mut c, "dlq", "dlx", "rk").await;
+    // Declare a TTL queue that dead-letters to "dlx" with routing-key "rk".
+    declare_queue_args(&mut c, "srcq", &[
+        ("x-message-ttl", FieldValue::UnsignedInt(100)),
+        ("x-dead-letter-exchange", FieldValue::LongString(b"dlx".to_vec())),
+        ("x-dead-letter-routing-key", FieldValue::LongString(b"rk".to_vec())),
+    ]).await;
+    c.publish("", "srcq", b"will-die").await;
+    // Wait for TTL + dead-letter routing.
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    // Trigger expiry on srcq (publish a dummy to pump).
+    c.publish("", "srcq", b"trigger").await;
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    // The dead-lettered message should arrive in dlq.
+    c.send_frame(&Frame::Method {
+        channel: 1,
+        method: AmqpMethod::BasicGet(amqp_codec::generated::BasicGetArgs {
+            ticket: 0, queue: "dlq".into(), no_ack: true,
+        }),
+    }).await;
+    let reply = c.recv_frame().await;
+    match reply {
+        Frame::Method { method: AmqpMethod::BasicGetOk(_), .. } => {
+            let _ = c.recv_frame().await; // header
+            let body = c.recv_frame().await;
+            if let Frame::Body { data, .. } = body {
+                assert_eq!(data.as_ref(), b"will-die");
+            }
+        }
+        other => panic!("expected dead-lettered message in dlq, got {other:?}"),
+    }
+}

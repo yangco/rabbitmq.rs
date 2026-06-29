@@ -316,6 +316,8 @@ impl Actor for Queue {
                 }
             }
             QueueMessage::Get { reply, no_ack } => {
+                // Expire any TTL-elapsed messages before pulling.
+                expire_ttl(state);
                 let result = state.messages.pop_front().map(|qm| {
                     let remaining = state.messages.len() as u32;
                     let got = GotMessage {
