@@ -198,6 +198,21 @@ impl Channel {
                     );
                     return;
                 }
+                // If the queue already exists, return it without re-creating.
+                // Re-declaring must NOT spawn a new actor (would orphan the old
+                // one + its messages/consumers). 对位 rabbit_amqqueue idempotent
+                // declare. (Equivalence checking → PRECONDITION_FAILED is P7.)
+                if state.broker.read().unwrap().queue_actor(&name).is_some() {
+                    write_method(
+                        state,
+                        AmqpMethod::QueueDeclareOk(QueueDeclareOkArgs {
+                            queue: name,
+                            message_count: 0,
+                            consumer_count: 0,
+                        }),
+                    );
+                    return;
+                }
                 // Durable queues get a SegmentStore backing (fresh, empty here;
                 // recovery uses SegmentStore::open on startup).
                 let backing: Option<Box<dyn rabbit_queue_classic::BackingQueue>> = if durable {
