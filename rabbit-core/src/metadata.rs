@@ -40,7 +40,7 @@ pub struct Binding {
 
 /// In-memory broker metadata. Read-heavy (routing on every publish) so callers
 /// wrap it in `Arc<RwLock<Metadata>>`.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct Metadata {
     pub exchanges: HashMap<String, Exchange>,
     pub queues: HashMap<String, QueueMeta>,
