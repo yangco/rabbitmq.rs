@@ -151,7 +151,16 @@ async fn spawn_connection(
     users: crate::auth_store::SharedUserStore,
     raft: Option<rabbit_cluster::Raft>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let (writer_ref, writer_handle) = Actor::spawn(None, ConnectionWriter, write_half).await?;
+    let writer_config = crate::connection::writer::WriterConfig::from_env();
+    let (writer_ref, writer_handle) = Actor::spawn(
+        None,
+        ConnectionWriter,
+        crate::connection::writer::WriterArgs {
+            write_half,
+            config: writer_config,
+        },
+    )
+    .await?;
     let (_reader_ref, reader_handle) = Actor::spawn(
         None,
         ConnectionReader,

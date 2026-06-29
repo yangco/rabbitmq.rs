@@ -98,8 +98,19 @@ mod tests {
         let (server_sock, _) = listener.accept().await.unwrap();
         let (_, write_half) = server_sock.into_split();
 
-        let (writer, handle) =
-            Actor::spawn(None, ConnectionWriter, write_half).await.unwrap();
+        let (writer, handle) = Actor::spawn(
+            None,
+            ConnectionWriter,
+            crate::connection::writer::WriterArgs {
+                write_half,
+                config: crate::connection::writer::WriterConfig {
+                    batch_size: 0, // flush immediately in tests
+                    flush_interval: std::time::Duration::from_millis(1),
+                },
+            },
+        )
+        .await
+        .unwrap();
 
         let sender = start_sender(writer.clone(), Duration::from_millis(40));
         // Expect at least one heartbeat frame (8 bytes) within a short window.

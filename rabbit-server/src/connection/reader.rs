@@ -540,8 +540,19 @@ mod tests {
         let (server_sock, _) = listener.accept().await.unwrap();
         let (read_half, write_half) = server_sock.into_split();
 
-        let (writer_ref, _writer_handle) =
-            Actor::spawn(None, ConnectionWriter, write_half).await.unwrap();
+        let (writer_ref, _writer_handle) = Actor::spawn(
+            None,
+            ConnectionWriter,
+            crate::connection::writer::WriterArgs {
+                write_half,
+                config: crate::connection::writer::WriterConfig {
+                    batch_size: 0,
+                    flush_interval: std::time::Duration::from_millis(1),
+                },
+            },
+        )
+        .await
+        .unwrap();
         let (_reader_ref, _reader_handle) = Actor::spawn(
             None,
             ConnectionReader,
