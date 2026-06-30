@@ -9,6 +9,8 @@ description = "RabbitMQ Streams binary protocol codec"
 [dependencies]
 bytes.workspace = true
 thiserror.workspace = true
+# CRC-32 (IEEE 802.3) for Deliver chunk validation — matches Python zlib.crc32.
+crc32fast = "1"
 
 [dev-dependencies]
 proptest = "1"
