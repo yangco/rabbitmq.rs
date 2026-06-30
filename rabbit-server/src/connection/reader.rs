@@ -42,6 +42,8 @@ pub enum ReaderMessage {
     InboundFrame(Frame),
     /// P2-latency: all frames decoded from one TCP read, batched.
     InboundFrames(Vec<Frame>),
+    /// AMQP 1.0 outbound frame (from the AMQP 1.0 handler to the writer).
+    Amqp10Outbound(Vec<u8>),
     /// The read half reached EOF or a fatal read error.
     ConnectionClosed,
     /// No traffic within `2 × heartbeat` (peer presumed dead).
@@ -144,6 +146,12 @@ impl Actor for ConnectionReader {
                 } else {
                     self.on_frames_batch(myself, frames, state).await?;
                 }
+            }
+            // AMQP 1.0 outbound: write raw bytes to the socket via writer.
+            ReaderMessage::Amqp10Outbound(raw_frame) => {
+                let _ = state.writer.send_message(WriterMessage::WriteBytes(
+                    bytes::BytesMut::from(&raw_frame[..])
+                ));
             }
             ReaderMessage::ConnectionClosed | ReaderMessage::HeartbeatTimeout => {
                 begin_close(&myself, state);
@@ -573,6 +581,13 @@ async fn run_read_loop(mut read_half: OwnedReadHalf, reader: ActorRef<ReaderMess
     let mut hdr = [0u8; 8];
     if read_half.read_exact(&mut hdr).await.is_err() {
         let _ = reader.send_message(ReaderMessage::ConnectionClosed);
+        return;
+    }
+    // AMQP 1.0 protocol header: switch to AMQP 1.0 read loop.
+    if hdr == [b'A', b'M', b'Q', b'P', 0, 1, 0, 0] {
+        // Hand off to the AMQP 1.0 handler. The reader actor will be stopped
+        // by the caller; we keep reading from the same read_half.
+        crate::amqp10::run_amqp10_read_loop(read_half, reader.clone()).await;
         return;
     }
     if reader
