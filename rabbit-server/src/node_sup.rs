@@ -59,21 +59,19 @@ impl Actor for NodeSup {
             broker.write().unwrap().raft = Some(raft.clone());
         }
 
+        // Load unified config.
+        let config = crate::config::Config::load();
+
         // Spawn the management HTTP API alongside the AMQP listener.
-        let mgmt_bind = std::env::var("RABBITMQ_RS_MGMT_BIND")
-            .unwrap_or_else(|_| crate::management::DEFAULT_MGMT_BIND.to_string());
+        let mgmt_bind = format!("0.0.0.0:{}", config.management_tcp_port);
         let mgmt_broker = broker.clone();
         tokio::spawn(async move {
             crate::management::serve_management(&mgmt_bind, mgmt_broker).await;
         });
 
         // Stream listener (:5552) if enabled.
-        let stream_enabled = std::env::var("RABBITMQ_RS_STREAM_ENABLED")
-            .map(|s| s == "true" || s == "1" || s == "yes")
-            .unwrap_or(true);
-        if stream_enabled {
-            let stream_bind = std::env::var("RABBITMQ_RS_STREAM_BIND")
-                .unwrap_or_else(|_| crate::stream::DEFAULT_STREAM_BIND.to_string());
+        if config.stream_enabled {
+            let stream_bind = config.stream_listeners_tcp_default.clone();
             let stream_users = crate::auth_store::default_store();
             tokio::spawn(async move {
                 crate::stream::serve_stream(&stream_bind, stream_users).await;
@@ -81,20 +79,16 @@ impl Actor for NodeSup {
         }
 
         // Dedicated AMQP 1.0 listener (if configured separately).
-        let proto_config = crate::amqp10_config::ProtocolConfig::from_env();
-        if let Some(ref amqp10_bind) = proto_config.amqp10_bind {
-            let amqp10_broker = broker.clone();
-            let amqp10_raft = raft.clone();
-            let amqp10_bind = amqp10_bind.clone();
-            let sup_clone = myself.clone();
-            tokio::spawn(async move {
-                run_accept_loop(
-                    sup_clone,
-                    amqp10_bind,
-                    amqp10_broker,
-                    amqp10_raft,
-                ).await;
-            });
+        if config.amqp10_enabled {
+            if let Some(amqp10_bind) = config.raw.get("amqp1_0.listener") {
+                let amqp10_broker = broker.clone();
+                let amqp10_raft = raft.clone();
+                let amqp10_bind = amqp10_bind.clone();
+                let sup_clone = myself.clone();
+                tokio::spawn(async move {
+                    run_accept_loop(sup_clone, amqp10_bind, amqp10_broker, amqp10_raft).await;
+                });
+            }
         }
 
         let sup = myself.clone();

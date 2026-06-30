@@ -7,6 +7,7 @@
 pub mod amqp10;
 pub mod amqp10_config;
 pub mod broker;
+pub mod config;
 pub mod auth_store;
 pub mod channel;
 pub mod connection;

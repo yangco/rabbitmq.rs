@@ -11,20 +11,22 @@ use rabbit_server::node_sup::{NodeSup, NodeSupArgs, NodeSupMessage, DEFAULT_BIND
 
 #[tokio::main]
 async fn main() {
+    let config = rabbit_server::config::Config::load();
+
     tracing_subscriber::fmt()
         .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(&config.log_console_level)),
         )
         .init();
 
-    let bind =
-        std::env::var("RABBITMQ_RS_BIND").unwrap_or_else(|_| DEFAULT_BIND.to_string());
-    let data_dir = rabbit_server::storage::DataDir::from_env();
-    let proto_config = rabbit_server::amqp10_config::ProtocolConfig::from_env();
+    let bind = config.listeners_tcp_default.clone();
+    let data_dir = rabbit_server::storage::DataDir::new(config.data_dir.clone());
     info!(%bind, data_dir = ?data_dir.root,
-          amqp091 = proto_config.amqp091_enabled,
-          amqp10 = proto_config.amqp10_enabled,
-          amqp10_bind = ?proto_config.amqp10_bind,
+          mgmt_port = config.management_tcp_port,
+          stream = %config.stream_listeners_tcp_default,
+          amqp091 = config.amqp091_enabled,
+          amqp10 = config.amqp10_enabled,
+          stream_enabled = config.stream_enabled,
           "starting rabbitmq.rs");
 
     // P11: cluster mode — if RABBITMQ_RS_NODE_ID is set, start Raft.
