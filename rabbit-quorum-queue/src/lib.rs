@@ -1,0 +1,9 @@
+//! Quorum queue: Raft-replicated FIFO / strict-priority queue state machine.
+//! 对位: deps/rabbit/src/rabbit_fifo.erl + rabbit_fifo_pq.erl.
+
+pub mod priority;
+pub mod types;
+// pub mod storage;   // Task 3.x
+// pub mod raft_node; // Task 4.x
+
+pub use types::*;
