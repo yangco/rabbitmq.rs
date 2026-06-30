@@ -169,6 +169,21 @@ impl QuorumStateMachine {
         }
     }
 
+    /// On leader change / consumer disconnect: return all checked-out msgs to
+    /// their priority tails WITHOUT incrementing delivery_count. The msgs are
+    /// presumed never to have been "really attempted" by a consumer, so when
+    /// re-delivered `redelivered` stays `false`. This contrasts with `Return`
+    /// (consumer nack), which DOES increment the count. Consumer credit is
+    /// intentionally not restored: the consumer is presumed gone/restarting.
+    /// 对位: rabbit_fifo return_all (DeliveryFailed=false path).
+    pub fn requeue_checked_out_for_failover(&mut self) {
+        for (_consumer, co) in std::mem::take(&mut self.checked_out).into_iter() {
+            for (_id, m) in co {
+                self.buckets.requeue_tail(m);
+            }
+        }
+    }
+
     /// Remove every expired message across ALL priority bucket heads.
     /// A fresh (non-expired) high-priority head does NOT block expiry of a
     /// lower-priority bucket's expired head — this is what distinguishes
@@ -371,6 +386,32 @@ mod tests {
             .dead_letter
             .iter()
             .any(|(m, r)| m.id == 1 && r == "delivery_limit"));
+    }
+
+    #[test]
+    fn leader_change_requeue_does_not_mark_redelivered() {
+        let mut sm = QuorumStateMachine::new(cfg());
+        sm.apply(QuorumCommand::Enqueue {
+            enqueuer: 1,
+            seq: 1,
+            msg: msg(1, 5),
+        });
+        sm.apply(QuorumCommand::Checkout {
+            consumer: 1,
+            credit: 10,
+        });
+        sm.deliver_one(1); // checked_out: id 1, delivery_count == 0
+        // Simulate leader change: checked_out msgs return WITHOUT bumping count.
+        sm.requeue_checked_out_for_failover();
+        let o = sm.deliver_one(1);
+        assert!(
+            matches!(o, ApplyOutcome::Delivered {
+                msg_id: 1,
+                redelivered: false,
+                ..
+            }),
+            "failover redelivery must not set redelivered"
+        );
     }
 
     #[test]
