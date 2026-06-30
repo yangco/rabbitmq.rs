@@ -159,6 +159,26 @@ impl QuorumStateMachine {
                 }
                 ApplyOutcome::Ok
             }
+            // Task 4.3-defect2: trigger TTL expiry across all priority heads,
+            // then drain the accumulated dead_letter vec (filled by Return /
+            // Discard / expire_now) into a single DeadLetters outcome the host
+            // routes to the DLX. Idempotent: a repeat tick with empty state
+            // returns DeadLetters(vec![]).
+            QuorumCommand::ExpireAndDrain => {
+                let _ = self.expire_now();
+                let drained = std::mem::take(&mut self.dead_letter);
+                let entries = drained
+                    .into_iter()
+                    .map(|(msg, reason)| DeadLetterEntry {
+                        exchange: msg.exchange,
+                        routing_key: msg.routing_key,
+                        body: msg.body,
+                        properties: msg.properties,
+                        reason,
+                    })
+                    .collect();
+                ApplyOutcome::DeadLetters(entries)
+            }
         }
     }
 
@@ -481,6 +501,41 @@ mod tests {
             .get(&1)
             .map(|m| m.is_empty())
             .unwrap_or(true));
+    }
+
+    #[test]
+    fn expire_and_drain_returns_and_clears_dead_letters() {
+        // Task 4.3-defect2: ExpireAndDrain must (a) trigger TTL expiry and
+        // (b) drain the dead_letter vec into a DeadLetters outcome the host
+        // can route to the DLX. A second tick must return empty (idempotent).
+        let mut sm = QuorumStateMachine::new(cfg());
+        let mut m = msg(0, 5);
+        m.body = Bytes::from_static(b"payload");
+        m.exchange = "amq.direct".into();
+        m.routing_key = "rk".into();
+        m.expiry_ts = Some(1); // already expired relative to now_ms()
+        sm.apply(QuorumCommand::Enqueue {
+            enqueuer: 1,
+            seq: 1,
+            msg: m,
+        });
+
+        let o = sm.apply(QuorumCommand::ExpireAndDrain);
+        let entries = match o {
+            ApplyOutcome::DeadLetters(e) => e,
+            other => panic!("expected DeadLetters, got {other:?}"),
+        };
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].body.as_ref(), b"payload");
+        assert_eq!(entries[0].exchange, "amq.direct");
+        assert_eq!(entries[0].routing_key, "rk");
+        assert_eq!(entries[0].reason, "expired");
+        // Drain is destructive: dead_letter must now be empty.
+        assert!(sm.dead_letter.is_empty());
+
+        // Idempotent: a second tick finds nothing to expire or drain.
+        let o2 = sm.apply(QuorumCommand::ExpireAndDrain);
+        assert!(matches!(o2, ApplyOutcome::DeadLetters(ref e) if e.is_empty()));
     }
 
     #[test]

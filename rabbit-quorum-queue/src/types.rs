@@ -69,6 +69,26 @@ pub enum QuorumCommand {
     /// Read-only: returns priority_lengths snapshot (applied as a no-op command
     /// so the read goes through raft linearizable read / apply path).
     QueryStats,
+    /// Drain TTL-expired messages (via `expire_now`) AND the SM's accumulated
+    /// `dead_letter` vec (from Return delivery_limit / Discard / expiry) into a
+    /// single `ApplyOutcome::DeadLetters`. The host routes each entry to the
+    /// DLX. Idempotent across ticks: a second call with an empty vec returns
+    /// `DeadLetters(vec![])`. This is a replicated command so expiry is durable
+    /// across leader failover.
+    ExpireAndDrain,
+}
+
+/// A dead-lettered message ready for DLX routing by the host actor. The
+/// `properties` field carries the raw AMQP-encoded `BasicProperties` bytes
+/// (same encoding the host uses for live delivery); the host decodes them
+/// before re-publishing so it can mutate headers (e.g. add `x-death`).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct DeadLetterEntry {
+    pub exchange: String,
+    pub routing_key: String,
+    pub body: bytes::Bytes,
+    pub properties: bytes::Bytes,
+    pub reason: String,
 }
 
 /// Result of applying a command (what the SM hands back to the raft layer).
@@ -94,4 +114,8 @@ pub enum ApplyOutcome {
     },
     Stats { priority_lengths: Vec<(u8, usize)>, len: usize },
     DeadLettered { msg_id: MsgId, reason: String },
+    /// Outcome of `QuorumCommand::ExpireAndDrain`: the dead-lettered messages
+    /// the host must route to the DLX (empty when nothing expired/was discarded
+    /// since the last tick — makes the drain idempotent).
+    DeadLetters(Vec<DeadLetterEntry>),
 }

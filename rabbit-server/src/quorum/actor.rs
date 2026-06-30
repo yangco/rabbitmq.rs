@@ -150,13 +150,109 @@ impl QuorumQueue {
                 exchange,
                 routing_key,
                 message,
+                // Forward the SM-computed flag (delivery_count > 0 ⇒ true).
+                redelivered,
             };
             if !no_ack {
                 *state.consumer_unacked.entry(ctag.clone()).or_insert(0) += 1;
                 state.unacked.insert(msg_id, ctag);
             }
             let _ = consumer.channel.send_message(deliver);
-            let _ = redelivered; // channel re-encodes with redelivered=false (classic parity)
+        }
+    }
+
+    /// Drain the SM's dead-letter vec (TTL-expired + delivery_limit-exceeded +
+    /// nack-discarded) via a replicated `ExpireAndDrain` command and route each
+    /// entry to the configured DLX. If no DLX is configured the entries are
+    /// dropped (logged at debug). Mirrors the classic queue's `dead_letter`
+    /// routing shape (`queue.rs`): snapshot broker targets under the read lock,
+    /// drop the lock, then fan out `QueueMessage::Publish` to each target actor
+    /// so we never hold a broker lock across an await.
+    async fn drain_dead_letters(state: &mut QuorumQueueState) {
+        let entries = match state
+            .raft
+            .submit(rabbit_quorum_queue::QuorumCommand::ExpireAndDrain)
+            .await
+        {
+            Ok(rabbit_quorum_queue::ApplyOutcome::DeadLetters(e)) => e,
+            _ => return,
+        };
+        if entries.is_empty() {
+            return;
+        }
+        let Some(dlx) = state.policy.dlx_exchange.clone() else {
+            debug!(
+                queue = %state.name,
+                count = entries.len(),
+                "quorum dead-lettered msgs dropped (no DLX configured)"
+            );
+            return;
+        };
+        let queue_name = state.name.clone();
+        let dlx_routing_default = state.policy.dlx_routing_key.clone();
+        for e in entries {
+            // Decode the AMQP-encoded properties so we can attach the x-death
+            // header (best-effort; on decode failure we route without it).
+            let mut props = {
+                let mut cursor = &e.properties[..];
+                BasicProperties::decode(&mut cursor).unwrap_or_default()
+            };
+            // Minimal x-death header table (parity with classic queue.rs:501-522,
+            // but without the per-message routing-fields lookup which the SM
+            // doesn't expose here — we use the entry's own exchange/routing_key).
+            let mut headers = props.headers.clone().unwrap_or_default();
+            let mut x_death = amqp_codec::domain::FieldTable::new();
+            x_death.push(
+                "queue",
+                amqp_codec::domain::FieldValue::LongString(queue_name.as_bytes().to_vec()),
+            );
+            x_death.push(
+                "reason",
+                amqp_codec::domain::FieldValue::LongString(e.reason.as_bytes().to_vec()),
+            );
+            x_death.push(
+                "exchange",
+                amqp_codec::domain::FieldValue::LongString(e.exchange.as_bytes().to_vec()),
+            );
+            x_death.push(
+                "routing-keys",
+                amqp_codec::domain::FieldValue::LongString(e.routing_key.as_bytes().to_vec()),
+            );
+            headers.push(
+                "x-death",
+                amqp_codec::domain::FieldValue::Table(x_death),
+            );
+            props.headers = Some(headers);
+
+            let routing_key = dlx_routing_default
+                .clone()
+                .unwrap_or_else(|| e.routing_key.clone());
+            let message = ContentMessage {
+                properties: props,
+                body: e.body,
+            };
+            // Snapshot routing targets under the read lock, then drop it before
+            // the async sends (the broker lock must not be held across an await).
+            let targets = {
+                let broker = state.broker.read().unwrap();
+                broker.route_actors_with_headers(
+                    &dlx,
+                    &routing_key,
+                    message
+                        .properties
+                        .headers
+                        .as_ref()
+                        .unwrap_or(&Default::default()),
+                )
+            };
+            for q in targets {
+                let _ = q.send_message(QueueMessage::Publish {
+                    exchange: dlx.clone(),
+                    routing_key: routing_key.clone(),
+                    message: message.clone(),
+                    confirm: None,
+                });
+            }
         }
     }
 }
@@ -427,7 +523,10 @@ impl Actor for QuorumQueue {
             }
             QueueMessage::Sync => {
                 // Quorum queues persist via raft (no SegmentStore to fsync).
-                // No-op for parity with the classic QueueMessage::Sync tick.
+                // The Sync tick is the trigger for TTL expiry + dead-letter
+                // drain: a replicated ExpireAndDrain command routes expired /
+                // discarded / delivery-limit-exceeded messages to the DLX.
+                Self::drain_dead_letters(state).await;
             }
         }
         Ok(())

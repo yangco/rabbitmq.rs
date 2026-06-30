@@ -49,6 +49,11 @@ pub enum ChannelMessage {
         exchange: String,
         routing_key: String,
         message: amqp_codec::ContentMessage,
+        /// AMQP `redelivered` flag. True when the queue has previously
+        /// delivered this message to a consumer (e.g. after a nack-requeue).
+        /// Classic queues don't track this and pass `false`; quorum queues
+        /// derive it from the SM's `delivery_count > 0`.
+        redelivered: bool,
     },
     /// Reply to a basic.get from a queue actor.
     GetResponse(GetResponse),
@@ -711,12 +716,13 @@ impl Actor for Channel {
                 exchange,
                 routing_key,
                 message,
+                redelivered,
             } => {
                 let tag = next_tag(state);
                 if !no_ack {
                     state.unacked.insert(tag, (queue, msg_id));
                 }
-                write_deliver(state, consumer_tag, tag, exchange, routing_key, &message);
+                write_deliver(state, consumer_tag, tag, exchange, routing_key, &message, redelivered);
             }
             ChannelMessage::GetResponse(gr) => {
                 if let Some(got) = gr.result {
@@ -861,6 +867,7 @@ fn write_deliver(
     exchange: String,
     routing_key: String,
     message: &amqp_codec::ContentMessage,
+    redelivered: bool,
 ) {
     // P1-latency: pre-encode deliver + header + body into one buffer, send as
     // a single WriteBytes message — reduces 3 actor hops + 3 syscalls to 1.
@@ -869,7 +876,7 @@ fn write_deliver(
     Frame::Method {
         channel: ch,
         method: AmqpMethod::BasicDeliver(BasicDeliverArgs {
-            consumer_tag, delivery_tag, redelivered: false, exchange, routing_key,
+            consumer_tag, delivery_tag, redelivered, exchange, routing_key,
         }),
     }.encode(&mut buf);
     Frame::Header {

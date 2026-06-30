@@ -162,6 +162,10 @@ impl Queue {
             exchange: qm.exchange.clone(),
             routing_key: qm.routing_key.clone(),
             message: qm.message.clone(),
+            // Classic queues don't track prior delivery attempts — always false
+            // (parity with prior hardcoded behavior). Quorum queues set this
+            // from the SM's `delivery_count > 0`.
+            redelivered: false,
         };
         if !no_ack {
             // Persist delivered state for the durable backing (crash re-deliver).
