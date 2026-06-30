@@ -121,7 +121,7 @@ async fn recover_queue(
         },
     )
     .await
-    .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, format!("spawn queue: {e}")))?;
+    .map_err(|e| std::io::Error::other(format!("spawn queue: {e}")))?;
     // Recovery registers in-memory only — do NOT re-append to the WAL.
     broker.write().unwrap().apply_queue(
         QueueMeta {

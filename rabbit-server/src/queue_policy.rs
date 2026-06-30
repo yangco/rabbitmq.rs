@@ -61,15 +61,11 @@ impl QueuePolicy {
                 p.message_ttl = Some(*n as u64);
             }
         }
-        if let Some(v) = args.get("x-dead-letter-exchange") {
-            if let FieldValue::LongString(b) = v {
-                p.dlx_exchange = String::from_utf8(b.clone()).ok();
-            }
+        if let Some(FieldValue::LongString(b)) = args.get("x-dead-letter-exchange") {
+            p.dlx_exchange = String::from_utf8(b.clone()).ok();
         }
-        if let Some(v) = args.get("x-dead-letter-routing-key") {
-            if let FieldValue::LongString(b) = v {
-                p.dlx_routing_key = String::from_utf8(b.clone()).ok();
-            }
+        if let Some(FieldValue::LongString(b)) = args.get("x-dead-letter-routing-key") {
+            p.dlx_routing_key = String::from_utf8(b.clone()).ok();
         }
         if let Some(v) = args.get("x-max-priority") {
             if let FieldValue::UnsignedByte(n) = v {
@@ -92,18 +88,14 @@ impl QueuePolicy {
                 p.max_length_bytes = Some(*n as u64);
             }
         }
-        if let Some(v) = args.get("x-queue-mode") {
-            if let FieldValue::LongString(b) = v {
-                if b == b"lazy" {
-                    p.queue_mode = QueueMode::Lazy;
-                }
+        if let Some(FieldValue::LongString(b)) = args.get("x-queue-mode") {
+            if b == b"lazy" {
+                p.queue_mode = QueueMode::Lazy;
             }
         }
-        if let Some(v) = args.get("x-overflow") {
-            if let FieldValue::LongString(b) = v {
-                if b == b"reject-publish" {
-                    p.overflow = Overflow::RejectPublish;
-                }
+        if let Some(FieldValue::LongString(b)) = args.get("x-overflow") {
+            if b == b"reject-publish" {
+                p.overflow = Overflow::RejectPublish;
             }
         }
         p

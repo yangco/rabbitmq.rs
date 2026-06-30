@@ -141,25 +141,25 @@ pub fn decode_performative(value: &Value) -> Result<Performative, DecodeError> {
 
     Ok(match descriptor {
         desc::OPEN => Performative::Open(Open {
-            container_id: list.get(0).and_then(|v| v.as_str().map(String::from)).unwrap_or_default(),
+            container_id: list.first().and_then(|v| v.as_str().map(String::from)).unwrap_or_default(),
             hostname: list.get(1).and_then(|v| v.as_str().map(String::from)),
             max_frame_size: list.get(2).and_then(|v| v.as_ulong()).map(|v| v as u32),
             channel_max: list.get(3).and_then(|v| v.as_ulong()).map(|v| v as u16),
             idle_timeout: list.get(4).and_then(|v| v.as_ulong()).map(|v| v as u32),
         }),
         desc::CLOSE => Performative::Close(Close {
-            error: list.get(0).cloned(),
+            error: list.first().cloned(),
         }),
         desc::BEGIN => Performative::Begin(Begin {
-            remote_channel: list.get(0).and_then(|v| v.as_ulong()).map(|v| v as u16),
+            remote_channel: list.first().and_then(|v| v.as_ulong()).map(|v| v as u16),
             next_outgoing_id: list.get(1).and_then(|v| v.as_ulong()).unwrap_or(0) as u32,
             incoming_window: list.get(2).and_then(|v| v.as_ulong()).unwrap_or(65535) as u32,
             outgoing_window: list.get(3).and_then(|v| v.as_ulong()).unwrap_or(65536) as u32,
             handle_max: list.get(4).and_then(|v| v.as_ulong()).map(|v| v as u32),
         }),
-        desc::END => Performative::End(End { error: list.get(0).cloned() }),
+        desc::END => Performative::End(End { error: list.first().cloned() }),
         desc::ATTACH => Performative::Attach(Attach {
-            name: list.get(0).and_then(|v| v.as_str().map(String::from)).unwrap_or_default(),
+            name: list.first().and_then(|v| v.as_str().map(String::from)).unwrap_or_default(),
             handle: list.get(1).and_then(|v| v.as_ulong()).unwrap_or(0) as u32,
             role: if list.get(2).and_then(|v| v.as_bool()).unwrap_or(false) { Role::Receiver } else { Role::Sender },
             snd_settle_mode: list.get(3).and_then(|v| v.as_ulong()).map(|v| v as u8),
@@ -168,12 +168,12 @@ pub fn decode_performative(value: &Value) -> Result<Performative, DecodeError> {
             target: list.get(6).cloned(),
         }),
         desc::DETACH => Performative::Detach(Detach {
-            handle: list.get(0).and_then(|v| v.as_ulong()).unwrap_or(0) as u32,
+            handle: list.first().and_then(|v| v.as_ulong()).unwrap_or(0) as u32,
             closed: list.get(1).and_then(|v| v.as_bool()).unwrap_or(false),
             error: list.get(2).cloned(),
         }),
         desc::TRANSFER => Performative::Transfer(Transfer {
-            handle: list.get(0).and_then(|v| v.as_ulong()).unwrap_or(0) as u32,
+            handle: list.first().and_then(|v| v.as_ulong()).unwrap_or(0) as u32,
             delivery_id: list.get(1).and_then(|v| v.as_ulong()).map(|v| v as u32),
             delivery_tag: list.get(2).and_then(|v| v.as_binary().map(|b| b.to_vec())),
             message_format: list.get(3).and_then(|v| v.as_ulong()).map(|v| v as u32),
@@ -181,7 +181,7 @@ pub fn decode_performative(value: &Value) -> Result<Performative, DecodeError> {
             more: list.get(5).and_then(|v| v.as_bool()).unwrap_or(false),
         }),
         desc::FLOW => Performative::Flow(Flow {
-            next_incoming_id: list.get(0).and_then(|v| v.as_ulong()).map(|v| v as u32),
+            next_incoming_id: list.first().and_then(|v| v.as_ulong()).map(|v| v as u32),
             incoming_window: list.get(1).and_then(|v| v.as_ulong()).unwrap_or(0) as u32,
             next_outgoing_id: list.get(2).and_then(|v| v.as_ulong()).unwrap_or(0) as u32,
             outgoing_window: list.get(3).and_then(|v| v.as_ulong()).unwrap_or(0) as u32,
@@ -189,14 +189,14 @@ pub fn decode_performative(value: &Value) -> Result<Performative, DecodeError> {
             link_credit: list.get(5).and_then(|v| v.as_ulong()).map(|v| v as u32),
         }),
         desc::DISPOSITION => Performative::Disposition(Disposition {
-            role: if list.get(0).and_then(|v| v.as_bool()).unwrap_or(false) { Role::Receiver } else { Role::Sender },
+            role: if list.first().and_then(|v| v.as_bool()).unwrap_or(false) { Role::Receiver } else { Role::Sender },
             first: list.get(1).and_then(|v| v.as_ulong()).unwrap_or(0) as u32,
             last: list.get(2).and_then(|v| v.as_ulong()).map(|v| v as u32),
             settled: list.get(3).and_then(|v| v.as_bool()).unwrap_or(true),
             state: list.get(4).cloned(),
         }),
         desc::SASL_MECHANISMS => {
-            let mechs = list.get(0).and_then(|v| match v {
+            let mechs = list.first().and_then(|v| match v {
                 Value::Symbol(s) => Some(s.split(' ').map(String::from).collect()),
                 Value::Str(s) => Some(s.split(' ').map(String::from).collect()),
                 _ => None,
@@ -204,12 +204,12 @@ pub fn decode_performative(value: &Value) -> Result<Performative, DecodeError> {
             Performative::SaslMechanisms(mechs)
         }
         desc::SASL_INIT => Performative::SaslInit {
-            mechanism: list.get(0).and_then(|v| v.as_str().map(String::from)).unwrap_or_default(),
+            mechanism: list.first().and_then(|v| v.as_str().map(String::from)).unwrap_or_default(),
             initial_response: list.get(1).and_then(|v| v.as_binary().map(|b| b.to_vec())).unwrap_or_default(),
             hostname: list.get(2).and_then(|v| v.as_str().map(String::from)),
         },
         desc::SASL_OUTCOME => Performative::SaslOutcome {
-            code: list.get(0).and_then(|v| v.as_ulong()).unwrap_or(0) as u8,
+            code: list.first().and_then(|v| v.as_ulong()).unwrap_or(0) as u8,
             additional_data: list.get(1).and_then(|v| v.as_binary().map(|b| b.to_vec())),
         },
         other => Performative::Unknown(other, list),

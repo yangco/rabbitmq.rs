@@ -121,7 +121,7 @@ async fn handle_stream_connection(
     // if the first 4 bytes are not the RIQP magic, treat them as a frame prefix.
     let mut header = [0u8; 4];
     reader.read_exact(&mut header).await?;
-    if &header == stream_codec::PROTOCOL_HEADER {
+    if header == stream_codec::PROTOCOL_HEADER {
         writer.write_all(stream_codec::PROTOCOL_HEADER).await?;
         info!("Stream RIQP handshake done");
     } else {
@@ -167,11 +167,7 @@ async fn handle_stream_connection(
         }
 
         // Process all complete frames currently buffered.
-        loop {
-            let (frame, consumed) = match Frame::decode(&accumulated) {
-                Some(v) => v,
-                None => break,
-            };
+        while let Some((frame, consumed)) = Frame::decode(&accumulated) {
             accumulated.drain(..consumed);
 
             let responses = process_command(
@@ -354,7 +350,7 @@ async fn process_command(
             debug!(stream = %stream_name, count = messages.len(), "Published to stream");
             // Fan out to any subscribers of this stream (possibly on other conns).
             drop(store);
-            deliver_to_stream(&stream_name, &state).await;
+            deliver_to_stream(&stream_name, state).await;
             vec![Frame::notification(
                 cmd::PUBLISH_CONFIRM,
                 command::encode_publish_confirm(pub_id, &confirmed_ids),
@@ -403,7 +399,7 @@ async fn process_command(
                 command::encode_simple_response(corr, code::OK),
             )];
             // Deliver anything immediately available within initial credit.
-            deliver_to_stream(&stream_name, &state).await;
+            deliver_to_stream(&stream_name, state).await;
             out
         }
         cmd::UNSUBSCRIBE => {
@@ -430,7 +426,7 @@ async fn process_command(
                 subs.get(&sub_id).map(|s| s.stream.clone())
             };
             if let Some(stream) = stream {
-                deliver_to_stream(&stream, &state).await;
+                deliver_to_stream(&stream, state).await;
             }
             vec![]
         }

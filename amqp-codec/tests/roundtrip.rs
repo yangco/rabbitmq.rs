@@ -95,8 +95,8 @@ fn bit_packing_basic_publish() {
     let mut r = &buf[..];
     let decoded = BasicPublishArgs::decode(&mut r).unwrap();
     assert_eq!(decoded, args);
-    assert_eq!(decoded.mandatory, true);
-    assert_eq!(decoded.immediate, false);
+    assert!(decoded.mandatory);
+    assert!(!decoded.immediate);
 }
 
 // ---- content header properties: empty, full, and subsets round-trip ----
@@ -211,7 +211,7 @@ fn field_table_all_value_types_roundtrip() {
     t.push("slong", FieldValue::SignedLong(-9_000_000_000));
     t.push("ulong", FieldValue::UnsignedLong(18_000_000_000));
     t.push("f", FieldValue::Float(1.5));
-    t.push("d", FieldValue::Double(3.14159));
+    t.push("d", FieldValue::Double(3.14164));
     t.push("s", FieldValue::LongString(b"bytes here".to_vec()));
     t.push("arr", FieldValue::Array(vec![FieldValue::Bool(false), FieldValue::UnsignedShort(7)]));
     t.push("ts", FieldValue::Timestamp(1_700_000_000));

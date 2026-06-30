@@ -321,7 +321,7 @@ fn extract_address(value: &Option<Value>) -> Option<String> {
     // Source/Target is described(0x28/0x29, list[address, ...]).
     if let Value::Described(_, inner) = v {
         if let Value::List(items) = inner.as_ref() {
-            return items.get(0).and_then(|v| v.as_str().map(String::from));
+            return items.first().and_then(|v| v.as_str().map(String::from));
         }
     }
     None

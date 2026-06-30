@@ -198,10 +198,10 @@ impl RaftLogStorage<ClusterConfig> for MemStore {
         MemLogReader { inner: self.inner.clone() }
     }
     async fn save_vote(&mut self, vote: &Vote<NodeId>) -> Result<(), StorageError<NodeId>> {
-        self.inner.write().await.vote = Some(vote.clone()); Ok(())
+        self.inner.write().await.vote = Some(*vote); Ok(())
     }
     async fn read_vote(&mut self) -> Result<Option<Vote<NodeId>>, StorageError<NodeId>> {
-        Ok(self.inner.read().await.vote.clone())
+        Ok(self.inner.read().await.vote)
     }
     async fn save_committed(&mut self, committed: Option<LogId<NodeId>>) -> Result<(), StorageError<NodeId>> {
         self.inner.write().await.committed = committed; Ok(())

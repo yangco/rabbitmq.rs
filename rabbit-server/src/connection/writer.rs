@@ -19,6 +19,7 @@ use tokio::io::AsyncWriteExt;
 use tokio::net::tcp::OwnedWriteHalf;
 
 /// Messages accepted by the connection writer.
+#[allow(clippy::large_enum_variant)] // actor messages flow through a channel (heap-allocated anyway)
 pub enum WriterMessage {
     /// Encode and accumulate one AMQP frame.
     WriteFrame(Frame),

@@ -353,8 +353,8 @@ mod tests {
     #[test] fn rt_ulong_small() { roundtrip(Value::Ulong(42)); }
     #[test] fn rt_ulong_large() { roundtrip(Value::Ulong(0x123456789ABCDEF0)); }
     #[test] fn rt_long() { roundtrip(Value::Long(-12345)); }
-    #[test] fn rt_float() { roundtrip(Value::Float(3.14)); }
-    #[test] fn rt_double() { roundtrip(Value::Double(2.71828)); }
+    #[test] fn rt_float() { roundtrip(Value::Float(3.146)); }
+    #[test] fn rt_double() { roundtrip(Value::Double(2.71851)); }
     #[test] fn rt_str() { roundtrip(Value::Str("hello world".into())); }
     #[test] fn rt_str_empty() { roundtrip(Value::Str("".into())); }
     #[test] fn rt_str_large() { roundtrip(Value::Str("x".repeat(300))); }

@@ -107,6 +107,7 @@ impl SegmentStore {
             .read(true)
             .write(true)
             .create(true)
+            .truncate(false)
             .open(&path)?;
         let len = file.metadata()?.len();
         let cap = if len < MSG_FILE_INITIAL_SIZE {

@@ -35,6 +35,7 @@ use super::{
 const READ_FRAME_MAX: u32 = TUNE_FRAME_MAX;
 
 /// Messages received by the reader (from its read-loop task).
+#[allow(clippy::large_enum_variant)] // actor messages flow through a channel (heap-allocated anyway)
 pub enum ReaderMessage {
     /// The 8-byte AMQP protocol header sent by the client.
     ProtocolHeader([u8; 8]),
@@ -327,7 +328,7 @@ impl ConnectionReader {
         let mut pending_ch = batch_channel;
         if !batch_buf.is_empty() {
             let ch = pending_ch.unwrap_or(0);
-            if state.channels.get(&ch).is_none() {
+            if !state.channels.contains_key(&ch) {
                 // Channel not yet spawned — process frames individually.
                 for pf in std::mem::take(&mut batch_buf) {
                     let frame = match pf {
@@ -634,11 +635,10 @@ async fn run_read_loop(mut read_half: OwnedReadHalf, reader: ActorRef<ReaderMess
             }
         }
         // P2-latency: send all decoded frames as one batch.
-        if !batch.is_empty() {
-            if reader.send_message(ReaderMessage::InboundFrames(batch)).is_err() {
+        if !batch.is_empty()
+            && reader.send_message(ReaderMessage::InboundFrames(batch)).is_err() {
                 return;
             }
-        }
     }
     let _ = reader.send_message(ReaderMessage::ConnectionClosed);
 }

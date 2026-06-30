@@ -809,14 +809,11 @@ async fn priority_queue_delivers_higher_first() {
         ("x-max-priority", FieldValue::UnsignedByte(10)),
     ]).await;
     // Publish 3 messages with different priorities (low first).
-    let mut p_low = amqp_codec::generated::BasicProperties::default();
-    p_low.priority = Some(1);
+    let p_low = amqp_codec::generated::BasicProperties { priority: Some(1), ..Default::default() };
     c.publish_with_props("", "pq3", b"low", p_low).await;
-    let mut p_high = amqp_codec::generated::BasicProperties::default();
-    p_high.priority = Some(9);
+    let p_high = amqp_codec::generated::BasicProperties { priority: Some(9), ..Default::default() };
     c.publish_with_props("", "pq3", b"high", p_high).await;
-    let mut p_mid = amqp_codec::generated::BasicProperties::default();
-    p_mid.priority = Some(5);
+    let p_mid = amqp_codec::generated::BasicProperties { priority: Some(5), ..Default::default() };
     c.publish_with_props("", "pq3", b"mid", p_mid).await;
     // Consume no_ack and check order: high(9) → mid(5) → low(1).
     c.send_frame(&Frame::Method {

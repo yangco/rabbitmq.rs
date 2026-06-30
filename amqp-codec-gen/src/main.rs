@@ -197,7 +197,7 @@ fn main() -> ExitCode {
 
 // ---- generation ------------------------------------------------------------
 
-fn resolve_base<'a>(field: &Field, domains: &'a HashMap<String, String>) -> String {
+fn resolve_base(field: &Field, domains: &HashMap<String, String>) -> String {
     if let Some(t) = &field.r#type {
         t.clone()
     } else if let Some(d) = &field.domain {

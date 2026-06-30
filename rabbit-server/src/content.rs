@@ -32,6 +32,7 @@ pub struct Assembled {
 /// at a time). Stray header/body frames in `Idle` (no preceding publish) are
 /// ignored rather than crashing.
 #[derive(Debug, Default)]
+#[allow(clippy::large_enum_variant)] // one assembler per channel; size rarely matters here
 pub enum ContentAssembler {
     #[default]
     Idle,

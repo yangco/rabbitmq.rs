@@ -24,6 +24,12 @@ pub struct HeartbeatWatchdog {
     notify: Arc<Notify>,
 }
 
+impl Default for HeartbeatWatchdog {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl HeartbeatWatchdog {
     pub fn new() -> Self {
         HeartbeatWatchdog {

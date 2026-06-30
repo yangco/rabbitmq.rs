@@ -59,6 +59,7 @@ pub struct Consumer {
 }
 
 /// Messages handled by the queue actor.
+#[allow(clippy::large_enum_variant)] // actor messages flow through a channel (heap-allocated anyway)
 pub enum QueueMessage {
     /// Enqueue a message (routed from a publish). `confirm` carries the
     /// publisher-confirm handle (channel + publish seq) when confirms are on.
@@ -476,7 +477,7 @@ fn expire_ttl(state: &mut QueueState) {
     let queue_ttl = state.policy.message_ttl;
     loop {
         let front = state.messages.front();
-        let expired = front.map_or(false, |qm| {
+        let expired = front.is_some_and(|qm| {
             // Per-message TTL (expiration shortstr, ms) overrides per-queue.
             let msg_ttl = qm
                 .message
@@ -485,7 +486,7 @@ fn expire_ttl(state: &mut QueueState) {
                 .as_ref()
                 .and_then(|s| s.parse::<u64>().ok());
             let ttl = msg_ttl.or(queue_ttl);
-            ttl.map_or(false, |t| now.saturating_sub(qm.enqueued_at) >= t)
+            ttl.is_some_and(|t| now.saturating_sub(qm.enqueued_at) >= t)
         });
         if !expired {
             break;
