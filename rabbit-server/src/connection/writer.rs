@@ -42,7 +42,7 @@ pub struct WriterConfig {
 impl Default for WriterConfig {
     fn default() -> Self {
         Self {
-            batch_size: 32,
+            batch_size: 0,
             flush_interval: Duration::from_millis(1),
         }
     }
