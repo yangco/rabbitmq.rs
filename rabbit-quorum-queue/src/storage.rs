@@ -44,7 +44,6 @@ declare_raft_types!(
 
 pub type NodeId = u64;
 pub use openraft::BasicNode as Node;
-pub type QuorumRaft = openraft::Raft<QuorumTypeConfig>;
 
 // ---- Snapshot data ----
 //
