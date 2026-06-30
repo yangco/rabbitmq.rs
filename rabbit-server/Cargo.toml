@@ -13,6 +13,7 @@ rabbit-core = { path = "../rabbit-core" }
 rabbit-queue-classic = { path = "../rabbit-queue-classic" }
 rabbit-cluster = { path = "../rabbit-cluster" }
 amqp10-codec = { path = "../amqp10-codec" }
+stream-codec = { path = "../stream-codec" }
 ractor.workspace = true
 tokio.workspace = true
 tracing.workspace = true

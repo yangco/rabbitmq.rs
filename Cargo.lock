@@ -1178,6 +1178,7 @@ dependencies = [
  "ractor",
  "serde",
  "serde_json",
+ "stream-codec",
  "tempfile",
  "thiserror",
  "tokio",
@@ -1571,6 +1572,15 @@ checksum = "52d1cfed4120b4d927bf7c0f86d2087a4a7d6027c906d9f9d525a80573b9be51"
 dependencies = [
  "libc",
  "windows-sys",
+]
+
+[[package]]
+name = "stream-codec"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "proptest",
+ "thiserror",
 ]
 
 [[package]]

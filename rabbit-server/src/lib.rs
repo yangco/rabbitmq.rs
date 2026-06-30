@@ -17,5 +17,6 @@ pub mod queue;
 pub mod queue_policy;
 pub mod recovery;
 pub mod storage;
+pub mod stream;
 
 pub use connection::writer::{ConnectionWriter, WriterMessage};

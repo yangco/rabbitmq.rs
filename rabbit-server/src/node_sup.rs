@@ -67,6 +67,19 @@ impl Actor for NodeSup {
             crate::management::serve_management(&mgmt_bind, mgmt_broker).await;
         });
 
+        // Stream listener (:5552) if enabled.
+        let stream_enabled = std::env::var("RABBITMQ_RS_STREAM_ENABLED")
+            .map(|s| s == "true" || s == "1" || s == "yes")
+            .unwrap_or(true);
+        if stream_enabled {
+            let stream_bind = std::env::var("RABBITMQ_RS_STREAM_BIND")
+                .unwrap_or_else(|_| crate::stream::DEFAULT_STREAM_BIND.to_string());
+            let stream_users = crate::auth_store::default_store();
+            tokio::spawn(async move {
+                crate::stream::serve_stream(&stream_bind, stream_users).await;
+            });
+        }
+
         // Dedicated AMQP 1.0 listener (if configured separately).
         let proto_config = crate::amqp10_config::ProtocolConfig::from_env();
         if let Some(ref amqp10_bind) = proto_config.amqp10_bind {
