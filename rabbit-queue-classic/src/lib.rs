@@ -455,13 +455,20 @@ mod tests {
     }
 
     fn count_records(msg_path: &Path) -> usize {
-        // Read the whole file and count records by parsing len-prefixed entries.
+        // Read the file and count records by parsing len-prefixed entries.
+        // Stops at zero-length records (mmap pre-allocation padding).
         let mut buf = Vec::new();
         File::open(msg_path).unwrap().read_to_end(&mut buf).unwrap();
         let mut i = 0;
         let mut n = 0;
         while i + 4 <= buf.len() {
             let len = u32::from_be_bytes(buf[i..i + 4].try_into().unwrap()) as usize;
+            if len == 0 && i + 4 >= buf.len() {
+                break; // padding after last real record
+            }
+            if len == 0 {
+                break; // zero-length = padding
+            }
             i += 4 + len;
             n += 1;
         }

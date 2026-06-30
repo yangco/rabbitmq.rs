@@ -164,8 +164,22 @@ impl ConnectionReader {
             warn!("unexpected protocol header in state {:?}", state.conn_state);
             return Ok(());
         }
+        // AMQP 1.0 protocol header: "AMQP\0\1\0\0"
+        if hdr == [b'A', b'M', b'Q', b'P', 0, 1, 0, 0] {
+            info!("AMQP 1.0 protocol header detected; switching to AMQP 1.0 mode");
+            // Reply with our own AMQP 1.0 header + start SASL/AMQP handshake.
+            // For MVP: send the Open frame directly (no SASL — trust the connection).
+            crate::amqp10::handle_amqp10_connection(
+                state.writer.clone(),
+                state.broker.clone(),
+                state.users.clone(),
+            )
+            .await?;
+            // Mark connection as closed for the 0-9-1 reader — AMQP 1.0 takes over.
+            begin_close(&myself, state);
+            return Ok(());
+        }
         if hdr != AMQP_PROTOCOL_HEADER {
-            // RabbitMQ replies with its own header then closes on bad version.
             send_close_with_method(
                 &state.writer,
                 501,

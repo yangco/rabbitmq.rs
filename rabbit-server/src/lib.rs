@@ -4,6 +4,7 @@
 //! rabbit_amqp_writer.erl, rabbit_channel.erl. The binary in `main.rs` is a
 //! thin entrypoint over this crate.
 
+pub mod amqp10;
 pub mod broker;
 pub mod auth_store;
 pub mod channel;
