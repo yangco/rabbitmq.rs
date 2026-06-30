@@ -30,3 +30,41 @@ pub const MAX_PRIORITY: u8 = 31; // buckets indexed 0..=31
 
 pub const DEFAULT_PRIORITY: u8 = 4; // 对位: rabbit_fifo ?DEFAULT_PRIORITY
 pub const DEFAULT_DELIVERY_LIMIT: u32 = 20; // 对位: rabbit_quorum_queue ?DEFAULT_DELIVERY_LIMIT
+
+/// Persisted queue configuration (replicated via UpdateConfig).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, Default)]
+pub struct QueueConfig {
+    pub max_priority: Option<u8>,
+    pub message_ttl: Option<u64>,       // ms; x-message-ttl
+    pub delivery_limit: Option<u32>,    // default 20 if None when max_priority set
+    pub dlx_exchange: Option<String>,
+    pub dlx_routing_key: Option<String>,
+}
+
+/// Raft command payload. 对位: rabbit_fifo #command{} records.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub enum QuorumCommand {
+    Enqueue { enqueuer: EnqueuerId, seq: u64, msg: Msg },
+    Checkout { consumer: ConsumerId, credit: u16 },
+    Settle { consumer: ConsumerId, msg_ids: Vec<MsgId> },     // ack
+    Return { consumer: ConsumerId, msg_ids: Vec<MsgId> },     // nack requeue=true
+    Discard { consumer: ConsumerId, msg_ids: Vec<MsgId> },    // nack requeue=false
+    Credit { consumer: ConsumerId, credit: u16 },
+    Purge,
+    UpdateConfig { config: QueueConfig },
+    /// Read-only: returns priority_lengths snapshot (applied as a no-op command
+    /// so the read goes through raft linearizable read / apply path).
+    QueryStats,
+}
+
+/// Result of applying a command (what the SM hands back to the raft layer).
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub enum ApplyOutcome {
+    Ok,
+    Enqueued { msg_id: MsgId },
+    Duplicate,
+    OutOfSequence,
+    Delivered { msg_id: MsgId, priority: Priority, redelivered: bool },
+    Stats { priority_lengths: Vec<(u8, usize)>, len: usize },
+    DeadLettered { msg_id: MsgId, reason: String },
+}
