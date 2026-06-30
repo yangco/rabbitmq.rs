@@ -282,6 +282,27 @@ impl Actor for QuorumQueue {
         {
             warn!(error = %e, "quorum UpdateConfig failed");
         }
+        // Periodic Sync tick: drives TTL expiry + dead-letter drain
+        // (ExpireAndDrain). The classic queue only spawns this when a
+        // SegmentStore backing is present (its TTL is checked inline on
+        // basic.get/publish); quorum queues have no inline-expiry path on
+        // basic.get (the op is stubbed), so the tick is the ONLY expiry
+        // trigger and must always run. 对位: rabbit_amqqueue_process tick.
+        let sync_ref = myself.clone();
+        let sync_ms: u64 = std::env::var("RABBITMQ_RS_SYNC_INTERVAL_MS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(200);
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(std::time::Duration::from_millis(sync_ms));
+            ticker.tick().await; // skip immediate first tick
+            loop {
+                ticker.tick().await;
+                if sync_ref.send_message(QueueMessage::Sync).is_err() {
+                    break; // queue actor stopped
+                }
+            }
+        });
         Ok(QuorumQueueState {
             raft,
             myself,
@@ -318,12 +339,20 @@ impl Actor for QuorumQueue {
                 message.properties.encode(&mut pbuf);
                 let raw_priority = message.properties.priority.unwrap_or(DEFAULT_PRIORITY);
                 let priority = raw_priority.min(QQ_MAX_PRIORITY);
+                // Per-message `expiration` shortstr (ms) → absolute expiry_ts.
+                // 对位: rabbit_amqqueue_process per-message TTL. When set, it
+                // overrides any queue-level TTL for THIS message; the SM only
+                // applies `config.message_ttl` when expiry_ts is still None
+                // (state.rs Enqueue), so populating it here is sufficient.
+                let expiry_ts = message.properties.expiration.as_deref().and_then(|s| {
+                    s.parse::<u64>().ok().map(|ttl| now_ms().saturating_add(ttl))
+                });
                 let msg_in = rabbit_quorum_queue::types::Msg {
                     id: 0, // SM assigns on apply
                     priority,
                     body: message.body.clone(),
                     properties: pbuf.into(),
-                    expiry_ts: None,
+                    expiry_ts,
                     delivery_count: 0,
                     exchange: exchange.clone(),
                     routing_key: routing_key.clone(),
@@ -531,6 +560,14 @@ impl Actor for QuorumQueue {
         }
         Ok(())
     }
+}
+
+fn now_ms() -> u64 {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
 }
 
 #[cfg(test)]
