@@ -135,7 +135,15 @@ impl Actor for ConnectionReader {
                 if let Some(w) = &state.watchdog {
                     w.reset();
                 }
-                self.on_frames_batch(myself, frames, state).await?;
+                // Fast path: 0-1 frames → no batching overhead.
+                // Batch path: 2+ frames → group per channel into FrameBatch.
+                if frames.len() <= 1 {
+                    for frame in frames {
+                        self.on_frame(myself.clone(), frame, state).await?;
+                    }
+                } else {
+                    self.on_frames_batch(myself, frames, state).await?;
+                }
             }
             ReaderMessage::ConnectionClosed | ReaderMessage::HeartbeatTimeout => {
                 begin_close(&myself, state);
