@@ -1200,6 +1200,7 @@ dependencies = [
  "rabbit-cluster",
  "rabbit-core",
  "rabbit-queue-classic",
+ "rabbit-quorum-queue",
  "rabbitmq-common",
  "ractor",
  "serde",

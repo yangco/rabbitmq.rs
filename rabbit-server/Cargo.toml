@@ -11,6 +11,7 @@ rabbitmq-common = { path = "../rabbitmq-common" }
 amqp-codec = { path = "../amqp-codec" }
 rabbit-core = { path = "../rabbit-core" }
 rabbit-queue-classic = { path = "../rabbit-queue-classic" }
+rabbit-quorum-queue = { path = "../rabbit-quorum-queue" }
 rabbit-cluster = { path = "../rabbit-cluster" }
 amqp10-codec = { path = "../amqp10-codec" }
 stream-codec = { path = "../stream-codec" }

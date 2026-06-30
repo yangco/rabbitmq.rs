@@ -256,24 +256,59 @@ impl Channel {
                 } else {
                     None
                 };
-                let (queue_ref, _handle) = match Actor::spawn(
-                    None,
-                    Queue,
-                    QueueArgs {
-                        backing,
-                        recovered: Vec::new(),
-                        name: name.clone(),
-                        broker: state.broker.clone(),
-                        auto_delete,
-                        policy: crate::queue_policy::QueuePolicy::parse(&arguments),
-                    },
-                )
-                .await
+                let policy = crate::queue_policy::QueuePolicy::parse(&arguments);
+                let (queue_ref, _handle) = if policy.queue_type
+                    == crate::queue_policy::QueueType::Quorum
                 {
-                    Ok(v) => v,
-                    Err(e) => {
-                        warn!(error = ?e, "failed to spawn queue actor");
-                        return;
+                    // Quorum queue: spawn the raft-backed actor instead of the
+                    // classic in-memory Queue. 对位: rabbit_amqqueue quorum-mode
+                    // process spawn. node_id + addr come from env (single-node
+                    // default = node 1, ephemeral port).
+                    let node_id = std::env::var("RABBITMQ_RS_NODE_ID")
+                        .ok()
+                        .and_then(|s| s.parse::<u64>().ok())
+                        .unwrap_or(1);
+                    let addr = std::env::var("RABBITMQ_RS_RAFT_ADDR")
+                        .unwrap_or_else(|_| "127.0.0.1:0".into());
+                    match Actor::spawn(
+                        None,
+                        crate::quorum::QuorumQueue,
+                        crate::quorum::QuorumQueueArgs {
+                            name: name.clone(),
+                            broker: state.broker.clone(),
+                            policy,
+                            node_id,
+                            addr,
+                        },
+                    )
+                    .await
+                    {
+                        Ok(v) => v,
+                        Err(e) => {
+                            warn!(error = ?e, "failed to spawn quorum queue actor");
+                            return;
+                        }
+                    }
+                } else {
+                    match Actor::spawn(
+                        None,
+                        Queue,
+                        QueueArgs {
+                            backing,
+                            recovered: Vec::new(),
+                            name: name.clone(),
+                            broker: state.broker.clone(),
+                            auto_delete,
+                            policy,
+                        },
+                    )
+                    .await
+                    {
+                        Ok(v) => v,
+                        Err(e) => {
+                            warn!(error = ?e, "failed to spawn queue actor");
+                            return;
+                        }
                     }
                 };
                 if let Some(raft) = &state.raft {

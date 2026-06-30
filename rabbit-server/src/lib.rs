@@ -16,6 +16,7 @@ pub mod management;
 pub mod node_sup;
 pub mod queue;
 pub mod queue_policy;
+pub mod quorum;
 pub mod recovery;
 pub mod storage;
 pub mod stream;
