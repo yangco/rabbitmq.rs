@@ -128,6 +128,33 @@ impl QuorumStateMachine {
             redelivered,
         }
     }
+
+    /// Remove every expired message across ALL priority bucket heads.
+    /// A fresh (non-expired) high-priority head does NOT block expiry of a
+    /// lower-priority bucket's expired head — this is what distinguishes
+    /// priority-aware expiry from naive head-only `take_while`.
+    /// 对位: rabbit_fifo expire_batch (across all priorities).
+    pub fn expire_now(&mut self) -> Vec<MsgId> {
+        let now = now_ms();
+        let mut expired = Vec::new();
+        for p in 0..self.buckets.buckets.len() {
+            while let Some(front) = self.buckets.buckets[p].front() {
+                if front.expiry_ts.map(|t| t <= now).unwrap_or(false) {
+                    let m = self.buckets.buckets[p].pop_front().unwrap();
+                    self.buckets.counts[p] -= 1;
+                    if self.buckets.buckets[p].is_empty() {
+                        self.buckets.bitmap &= !PriorityBuckets::bit_for(p as u8);
+                    }
+                    let id = m.id;
+                    self.dead_letter.push((m, "expired".into()));
+                    expired.push(id);
+                } else {
+                    break;
+                }
+            }
+        }
+        expired
+    }
 }
 
 fn now_ms() -> u64 {
@@ -208,6 +235,35 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn expiry_scans_all_priority_heads() {
+        let mut sm = QuorumStateMachine::new(cfg());
+        // High-priority head NOT expired; low-priority head already expired
+        // (expiry_ts=1 is long in the past relative to now_ms()).
+        let mut hi = msg(0, 9);
+        hi.expiry_ts = Some(now_ms().saturating_add(60_000));
+        let mut lo = msg(0, 1);
+        lo.expiry_ts = Some(1);
+        sm.apply(QuorumCommand::Enqueue {
+            enqueuer: 1,
+            seq: 1,
+            msg: hi,
+        });
+        sm.apply(QuorumCommand::Enqueue {
+            enqueuer: 1,
+            seq: 2,
+            msg: lo,
+        });
+        let expired = sm.expire_now();
+        assert_eq!(
+            expired.len(),
+            1,
+            "low-priority expired msg must be found despite fresh high-priority head"
+        );
+        assert_eq!(sm.dead_letter.len(), 1);
+        assert_eq!(sm.buckets.len(), 1, "fresh high-priority msg must remain");
     }
 
     #[test]
