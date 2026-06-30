@@ -67,6 +67,23 @@ impl Actor for NodeSup {
             crate::management::serve_management(&mgmt_bind, mgmt_broker).await;
         });
 
+        // Dedicated AMQP 1.0 listener (if configured separately).
+        let proto_config = crate::amqp10_config::ProtocolConfig::from_env();
+        if let Some(ref amqp10_bind) = proto_config.amqp10_bind {
+            let amqp10_broker = broker.clone();
+            let amqp10_raft = raft.clone();
+            let amqp10_bind = amqp10_bind.clone();
+            let sup_clone = myself.clone();
+            tokio::spawn(async move {
+                run_accept_loop(
+                    sup_clone,
+                    amqp10_bind,
+                    amqp10_broker,
+                    amqp10_raft,
+                ).await;
+            });
+        }
+
         let sup = myself.clone();
         tokio::spawn(async move {
             run_accept_loop(sup, bind, broker, raft).await;

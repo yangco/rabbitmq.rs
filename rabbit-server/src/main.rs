@@ -20,7 +20,12 @@ async fn main() {
     let bind =
         std::env::var("RABBITMQ_RS_BIND").unwrap_or_else(|_| DEFAULT_BIND.to_string());
     let data_dir = rabbit_server::storage::DataDir::from_env();
-    info!(%bind, data_dir = ?data_dir.root, "starting rabbitmq.rs");
+    let proto_config = rabbit_server::amqp10_config::ProtocolConfig::from_env();
+    info!(%bind, data_dir = ?data_dir.root,
+          amqp091 = proto_config.amqp091_enabled,
+          amqp10 = proto_config.amqp10_enabled,
+          amqp10_bind = ?proto_config.amqp10_bind,
+          "starting rabbitmq.rs");
 
     // P11: cluster mode — if RABBITMQ_RS_NODE_ID is set, start Raft.
     let raft = if let Ok(id_str) = std::env::var("RABBITMQ_RS_NODE_ID") {

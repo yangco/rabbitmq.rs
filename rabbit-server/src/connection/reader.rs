@@ -583,11 +583,21 @@ async fn run_read_loop(mut read_half: OwnedReadHalf, reader: ActorRef<ReaderMess
         let _ = reader.send_message(ReaderMessage::ConnectionClosed);
         return;
     }
-    // AMQP 1.0 protocol header: switch to AMQP 1.0 read loop.
+    // AMQP 1.0 protocol header: switch to AMQP 1.0 read loop (if enabled).
+    let proto_config = crate::amqp10_config::ProtocolConfig::from_env();
     if hdr == [b'A', b'M', b'Q', b'P', 0, 1, 0, 0] {
-        // Hand off to the AMQP 1.0 handler. The reader actor will be stopped
-        // by the caller; we keep reading from the same read_half.
+        if !proto_config.amqp10_enabled {
+            // AMQP 1.0 disabled — reject the connection.
+            let _ = reader.send_message(ReaderMessage::ConnectionClosed);
+            return;
+        }
+        tracing::info!("AMQP 1.0 protocol header detected; switching to AMQP 1.0 mode");
         crate::amqp10::run_amqp10_read_loop(read_half, reader.clone()).await;
+        return;
+    }
+    // AMQP 0-9-1: check if enabled.
+    if hdr == rabbitmq_common::AMQP_PROTOCOL_HEADER && !proto_config.amqp091_enabled {
+        let _ = reader.send_message(ReaderMessage::ConnectionClosed);
         return;
     }
     if reader

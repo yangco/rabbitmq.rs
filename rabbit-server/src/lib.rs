@@ -5,6 +5,7 @@
 //! thin entrypoint over this crate.
 
 pub mod amqp10;
+pub mod amqp10_config;
 pub mod broker;
 pub mod auth_store;
 pub mod channel;
