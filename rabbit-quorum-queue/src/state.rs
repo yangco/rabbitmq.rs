@@ -77,6 +77,12 @@ impl QuorumStateMachine {
                 self.checked_out.entry(consumer).or_default();
                 ApplyOutcome::Ok
             }
+            // Task 4.2: delivery is a raft-replicated command. Popping from
+            // buckets + inserting into checked_out happens inside apply, so a
+            // leader failover mid-checkout sees consistent state. The returned
+            // `Delivered` carries the full content for the host to write the
+            // AMQP frame without re-reading the SM.
+            QuorumCommand::Deliver { consumer } => self.deliver(consumer),
             QuorumCommand::Settle { consumer, msg_ids } => {
                 if let Some(co) = self.checked_out.get_mut(&consumer) {
                     for id in &msg_ids {
@@ -157,8 +163,19 @@ impl QuorumStateMachine {
     }
 
     /// Deliver one message to `consumer` in priority order. Exposed for
-    /// unit-testing the SM; the host actor uses `deliver_batch` (Phase 4).
+    /// unit-testing the SM; the host actor drives delivery through
+    /// `apply(QuorumCommand::Deliver { consumer })` (Task 4.2) so the checkout
+    /// is raft-replicated. Both paths share `deliver()`.
     pub fn deliver_one(&mut self, consumer: ConsumerId) -> ApplyOutcome {
+        self.deliver(consumer)
+    }
+
+    /// Shared delivery core: check credit, pop highest-priority msg, compute
+    /// `redelivered`, decrement credit, insert into checked_out, return
+    /// `Delivered` carrying the full content (consumer, routing fields, body,
+    /// properties) cloned from the popped msg before insertion. Returns `Ok`
+    /// when there is no credit or nothing to deliver.
+    fn deliver(&mut self, consumer: ConsumerId) -> ApplyOutcome {
         let cs = self.consumers.entry(consumer).or_default();
         if cs.credit == 0 {
             return ApplyOutcome::Ok;
@@ -174,14 +191,23 @@ impl QuorumStateMachine {
         let redelivered = msg.delivery_count > 0;
         let id = msg.id;
         let priority = msg.priority;
+        let exchange = msg.exchange.clone();
+        let routing_key = msg.routing_key.clone();
+        let body = msg.body.clone();
+        let properties = msg.properties.clone();
         self.checked_out
             .entry(consumer)
             .or_default()
             .insert(id, msg);
         ApplyOutcome::Delivered {
+            consumer,
             msg_id: id,
             priority,
             redelivered,
+            exchange,
+            routing_key,
+            body,
+            properties,
         }
     }
 
@@ -255,6 +281,8 @@ mod tests {
             properties: Default::default(),
             expiry_ts: None,
             delivery_count: 0,
+            exchange: "".into(),
+            routing_key: "".into(),
         }
     }
 
@@ -453,5 +481,60 @@ mod tests {
             .get(&1)
             .map(|m| m.is_empty())
             .unwrap_or(true));
+    }
+
+    #[test]
+    fn deliver_via_command_returns_content() {
+        // Task 4.2: delivery is a raft command; the apply outcome must carry
+        // the full message content (consumer + routing fields + body +
+        // properties) so the broker actor can build a Basic.Deliver frame
+        // straight from the apply response.
+        let mut sm = QuorumStateMachine::new(cfg());
+        let mut m = msg(0, 5);
+        m.body = Bytes::from_static(b"hi");
+        m.exchange = "amq.direct".into();
+        m.routing_key = "rk".into();
+        sm.apply(QuorumCommand::Enqueue {
+            enqueuer: 1,
+            seq: 1,
+            msg: m,
+        });
+        sm.apply(QuorumCommand::Checkout {
+            consumer: 1,
+            credit: 5,
+        });
+        let o = sm.apply(QuorumCommand::Deliver { consumer: 1 });
+        let delivered_id = match o {
+            ApplyOutcome::Delivered {
+                consumer,
+                msg_id,
+                priority,
+                redelivered,
+                exchange,
+                routing_key,
+                body,
+                properties,
+            } => {
+                assert_eq!(consumer, 1);
+                assert!(msg_id >= 1, "msg_id assigned by SM on enqueue");
+                assert_eq!(priority, 5);
+                assert!(!redelivered);
+                assert_eq!(exchange, "amq.direct");
+                assert_eq!(routing_key, "rk");
+                assert_eq!(body.as_ref(), b"hi");
+                assert!(properties.is_empty());
+                msg_id
+            }
+            other => panic!("expected Delivered, got {other:?}"),
+        };
+        // The msg must also be tracked in checked_out for the consumer (so a
+        // later Settle/Return/Discard can find it).
+        assert!(
+            sm.checked_out
+                .get(&1)
+                .map(|co| co.contains_key(&delivered_id))
+                .unwrap_or(false),
+            "delivered msg must land in checked_out"
+        );
     }
 }

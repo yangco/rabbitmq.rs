@@ -23,6 +23,13 @@ pub struct Msg {
     /// Increments only on consumer-side failure (Return), not on leader-change
     /// redelivery. Drives the AMQP `redelivered` flag (`> 0`).
     pub delivery_count: u64,
+    /// AMQP exchange the message was published to. Needed by the broker actor
+    /// (Phase 4) to build the `Basic.Deliver` frame on checkout. Empty for
+    /// the default exchange (published with routing key "").
+    pub exchange: String,
+    /// AMQP routing key the message was published with. Goes into the
+    /// `Basic.Deliver` frame's routing-key field verbatim.
+    pub routing_key: String,
 }
 
 /// Max supported priority (bitmap fits in one u64). 对位: rabbit_fifo_pq ?MAX_PRIORITY.
@@ -46,6 +53,13 @@ pub struct QueueConfig {
 pub enum QuorumCommand {
     Enqueue { enqueuer: EnqueuerId, seq: u64, msg: Msg },
     Checkout { consumer: ConsumerId, credit: u16 },
+    /// Deliver one message to `consumer` in priority order. This is a real
+    /// raft-replicated mutation (not a read): it pops from the buckets and
+    /// inserts into `checked_out`, so the checkout state is consistent across
+    /// leader failover. The apply outcome carries the full message content so
+    /// the host broker actor can write the `Basic.Deliver` frame without a
+    /// second read. 对位: rabbit_fifo checkout/deliver.
+    Deliver { consumer: ConsumerId },
     Settle { consumer: ConsumerId, msg_ids: Vec<MsgId> },     // ack
     Return { consumer: ConsumerId, msg_ids: Vec<MsgId> },     // nack requeue=true
     Discard { consumer: ConsumerId, msg_ids: Vec<MsgId> },    // nack requeue=false
@@ -64,7 +78,20 @@ pub enum ApplyOutcome {
     Enqueued { msg_id: MsgId },
     Duplicate,
     OutOfSequence,
-    Delivered { msg_id: MsgId, priority: Priority, redelivered: bool },
+    /// Outcome of `QuorumCommand::Deliver`. Carries the full message content
+    /// (consumer + identity + AMQP routing fields + body + properties bytes)
+    /// so the host broker actor can emit the `Basic.Deliver` frame directly
+    /// from the apply response, with no second lookup into the SM.
+    Delivered {
+        consumer: ConsumerId,
+        msg_id: MsgId,
+        priority: Priority,
+        redelivered: bool,
+        exchange: String,
+        routing_key: String,
+        body: bytes::Bytes,
+        properties: bytes::Bytes,
+    },
     Stats { priority_lengths: Vec<(u8, usize)>, len: usize },
     DeadLettered { msg_id: MsgId, reason: String },
 }

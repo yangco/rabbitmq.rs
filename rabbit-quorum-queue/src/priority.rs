@@ -97,6 +97,8 @@ mod tests {
             properties: Default::default(),
             expiry_ts: None,
             delivery_count: 0,
+            exchange: "".into(),
+            routing_key: "".into(),
         }
     }
 
