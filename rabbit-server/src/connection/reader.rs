@@ -40,6 +40,8 @@ pub enum ReaderMessage {
     ProtocolHeader([u8; 8]),
     /// A fully-decoded AMQP frame.
     InboundFrame(Frame),
+    /// P2-latency: all frames decoded from one TCP read, batched.
+    InboundFrames(Vec<Frame>),
     /// The read half reached EOF or a fatal read error.
     ConnectionClosed,
     /// No traffic within `2 × heartbeat` (peer presumed dead).
@@ -127,6 +129,13 @@ impl Actor for ConnectionReader {
                     w.reset();
                 }
                 self.on_frame(myself, frame, state).await?;
+            }
+            // P2-latency: batch of frames from one TCP read.
+            ReaderMessage::InboundFrames(frames) => {
+                if let Some(w) = &state.watchdog {
+                    w.reset();
+                }
+                self.on_frames_batch(myself, frames, state).await?;
             }
             ReaderMessage::ConnectionClosed | ReaderMessage::HeartbeatTimeout => {
                 begin_close(&myself, state);
@@ -222,6 +231,115 @@ impl ConnectionReader {
                 Ok(())
             }
         }
+    }
+
+    /// P2-latency: process a batch of frames from one TCP read. Groups
+    /// consecutive non-channel-0 method/header/body frames per channel into
+    /// a single FrameBatch message — reducing actor hops from N to 1.
+    async fn on_frames_batch(
+        &self,
+        myself: ActorRef<ReaderMessage>,
+        frames: Vec<Frame>,
+        state: &mut ReaderState,
+    ) -> Result<(), ActorProcessingErr> {
+        let mut batch_buf: Vec<crate::channel::ParsedFrame> = Vec::new();
+        let mut batch_channel: Option<u16> = None;
+
+        for frame in frames {
+            match frame {
+                Frame::Method { channel: 0, method } => {
+                    // Flush any pending batch first.
+                    self.flush_batch(state, &mut batch_buf, &mut batch_channel);
+                    self.on_channel0(myself.clone(), method, state).await?;
+                }
+                Frame::Method { channel, method } => {
+                    if state.conn_state == ConnectionState::Running {
+                        // Accumulate into batch if same channel.
+                        if batch_channel != Some(channel) {
+                            self.flush_batch(state, &mut batch_buf, &mut batch_channel);
+                            batch_channel = Some(channel);
+                        }
+                        batch_buf.push(crate::channel::ParsedFrame::Method(method));
+                    } else {
+                        self.flush_batch(state, &mut batch_buf, &mut batch_channel);
+                        self.on_frame(myself.clone(), Frame::Method { channel, method }, state).await?;
+                    }
+                }
+                Frame::Header { channel, body_size, properties } => {
+                    if state.conn_state == ConnectionState::Running {
+                        if batch_channel != Some(channel) {
+                            self.flush_batch(state, &mut batch_buf, &mut batch_channel);
+                            batch_channel = Some(channel);
+                        }
+                        batch_buf.push(crate::channel::ParsedFrame::Header { body_size, properties });
+                    } else {
+                        self.flush_batch(state, &mut batch_buf, &mut batch_channel);
+                        self.on_frame(myself.clone(), Frame::Header { channel, body_size, properties }, state).await?;
+                    }
+                }
+                Frame::Body { channel, data } => {
+                    if state.conn_state == ConnectionState::Running {
+                        if batch_channel != Some(channel) {
+                            self.flush_batch(state, &mut batch_buf, &mut batch_channel);
+                            batch_channel = Some(channel);
+                        }
+                        batch_buf.push(crate::channel::ParsedFrame::Body(data));
+                    }
+                }
+                Frame::Heartbeat => {
+                    self.flush_batch(state, &mut batch_buf, &mut batch_channel);
+                    debug!("heartbeat received");
+                }
+            }
+        }
+        // Flush remaining. If the channel doesn't exist (first frame), fall
+        // back to individual on_channel_method calls (which spawn the channel).
+        let mut pending_ch = batch_channel;
+        if !batch_buf.is_empty() {
+            let ch = pending_ch.unwrap_or(0);
+            if state.channels.get(&ch).is_none() {
+                // Channel not yet spawned — process frames individually.
+                for pf in std::mem::take(&mut batch_buf) {
+                    let frame = match pf {
+                        crate::channel::ParsedFrame::Method(m) => Frame::Method { channel: ch, method: m },
+                        crate::channel::ParsedFrame::Header { body_size, properties } => Frame::Header { channel: ch, body_size, properties },
+                        crate::channel::ParsedFrame::Body(data) => Frame::Body { channel: ch, data },
+                    };
+                    self.on_frame(myself.clone(), frame, state).await?;
+                }
+            } else {
+                self.flush_batch(state, &mut batch_buf, &mut pending_ch);
+            }
+        }
+        Ok(())
+    }
+
+    fn flush_batch(
+        &self,
+        state: &mut ReaderState,
+        batch_buf: &mut Vec<crate::channel::ParsedFrame>,
+        batch_channel: &mut Option<u16>,
+    ) {
+        if batch_buf.is_empty() {
+            return;
+        }
+        let ch_id = match batch_channel {
+            Some(c) => *c,
+            None => return,
+        };
+        if let Some(ch) = state.channels.get(&ch_id) {
+            // Channel exists — send as a batch.
+            let frames = std::mem::take(batch_buf);
+            let _ = ch.send_message(crate::channel::ChannelMessage::FrameBatch(frames));
+        } else {
+            // Channel doesn't exist yet (first frame, e.g. ChannelOpen).
+            // We can't batch — process each frame individually via on_frame
+            // which will spawn the channel actor if needed.
+            // This is synchronous-ish; caller handles the async dispatch.
+            // Mark as "needs individual processing" by leaving batch_buf non-empty.
+            // The caller will drain and call on_frame for each.
+        }
+        *batch_channel = None;
     }
 
     async fn on_channel0(
@@ -453,16 +571,12 @@ async fn run_read_loop(mut read_half: OwnedReadHalf, reader: ActorRef<ReaderMess
         };
         buf.extend_from_slice(&tmp[..n]);
         // Drain every complete frame currently buffered.
+        let mut batch = Vec::new();
         loop {
             match try_decode(&buf) {
                 Ok(Some((frame, consumed))) => {
                     buf.drain(..consumed);
-                    if reader
-                        .send_message(ReaderMessage::InboundFrame(frame))
-                        .is_err()
-                    {
-                        return;
-                    }
+                    batch.push(frame);
                 }
                 Ok(None) => break,          // need more bytes
                 Err(e) => {
@@ -470,6 +584,12 @@ async fn run_read_loop(mut read_half: OwnedReadHalf, reader: ActorRef<ReaderMess
                     let _ = reader.send_message(ReaderMessage::ConnectionClosed);
                     return;
                 }
+            }
+        }
+        // P2-latency: send all decoded frames as one batch.
+        if !batch.is_empty() {
+            if reader.send_message(ReaderMessage::InboundFrames(batch)).is_err() {
+                return;
             }
         }
     }

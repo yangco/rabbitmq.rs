@@ -24,6 +24,8 @@ use tracing::debug;
 pub enum WriterMessage {
     /// Encode and accumulate one AMQP frame.
     WriteFrame(Frame),
+    /// Write pre-encoded bytes directly (P1-latency: coalesced deliver+header+body).
+    WriteBytes(bytes::BytesMut),
     /// Flush the accumulated buffer to the socket immediately.
     Flush,
     /// Shut the write half down and stop the actor.
@@ -142,7 +144,14 @@ impl Actor for ConnectionWriter {
             WriterMessage::WriteFrame(frame) => {
                 frame.encode(&mut state.buf);
                 state.pending += 1;
-                // Flush immediately if batch is full or batching is disabled.
+                if state.config.batch_size == 0 || state.pending >= state.config.batch_size {
+                    state.flush().await?;
+                }
+            }
+            WriterMessage::WriteBytes(pre_encoded) => {
+                // P1-latency: pre-encoded bytes from a coalesced deliver; write immediately.
+                state.buf.extend_from_slice(&pre_encoded);
+                state.pending += 1;
                 if state.config.batch_size == 0 || state.pending >= state.config.batch_size {
                     state.flush().await?;
                 }

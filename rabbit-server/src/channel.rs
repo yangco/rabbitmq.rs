@@ -38,6 +38,8 @@ pub enum ChannelMessage {
     },
     /// Content-body frame (one or more follow the content header).
     ContentBody(Bytes),
+    /// P2-latency: multiple frames from one TCP read, batched to reduce hops.
+    FrameBatch(Vec<ParsedFrame>),
     /// A message pushed to a consumer by a queue actor.
     Deliver {
         consumer_tag: String,
@@ -67,6 +69,14 @@ pub struct ChannelArgs {
     pub broker: SharedBroker,
     /// Optional Raft handle for cluster metadata replication.
     pub raft: Option<rabbit_cluster::Raft>,
+}
+
+/// A parsed AMQP frame destined for the channel (P2-latency batch).
+#[derive(Debug, Clone)]
+pub enum ParsedFrame {
+    Method(AmqpMethod),
+    Header { body_size: u64, properties: BasicProperties },
+    Body(Bytes),
 }
 
 /// Server-generated consumer-tag sequence (per broker process).
@@ -638,6 +648,26 @@ impl Actor for Channel {
                     route_and_publish(state, myself.clone(), a.exchange, a.routing_key, a.message);
                 }
             }
+            // P2-latency: batch of frames from one TCP read — process in one hop.
+            ChannelMessage::FrameBatch(frames) => {
+                for pf in frames {
+                    match pf {
+                        ParsedFrame::Method(method) => {
+                            self.on_method(method, myself.clone(), state).await;
+                        }
+                        ParsedFrame::Header { body_size, properties } => {
+                            if let Some(a) = state.assembler.on_header(properties, body_size, state.frame_max as u64) {
+                                route_and_publish(state, myself.clone(), a.exchange, a.routing_key, a.message);
+                            }
+                        }
+                        ParsedFrame::Body(chunk) => {
+                            if let Some(a) = state.assembler.on_body(&chunk) {
+                                route_and_publish(state, myself.clone(), a.exchange, a.routing_key, a.message);
+                            }
+                        }
+                    }
+                }
+            }
             ChannelMessage::Deliver {
                 consumer_tag,
                 msg_id,
@@ -659,17 +689,23 @@ impl Actor for Channel {
                     if !got.no_ack {
                         state.unacked.insert(tag, (gr.queue.clone(), got.msg_id));
                     }
-                    let _ = state.writer.send_message(WriterMessage::WriteFrame(Frame::Method {
-                        channel: state.channel,
+                    // P1-latency: coalesce get-ok + header + body into one WriteBytes.
+                    let ch = state.channel;
+                    let mut buf = bytes::BytesMut::with_capacity(256 + got.message.body.len());
+                    Frame::Method {
+                        channel: ch,
                         method: AmqpMethod::BasicGetOk(BasicGetOkArgs {
-                            delivery_tag: tag,
-                            redelivered: false,
-                            exchange: got.exchange.clone(),
-                            routing_key: got.routing_key.clone(),
+                            delivery_tag: tag, redelivered: false,
+                            exchange: got.exchange.clone(), routing_key: got.routing_key.clone(),
                             message_count: got.message_count,
                         }),
-                    }));
-                    write_content(state, &got.message);
+                    }.encode(&mut buf);
+                    Frame::Header {
+                        channel: ch, body_size: got.message.body.len() as u64,
+                        properties: got.message.properties.clone(),
+                    }.encode(&mut buf);
+                    Frame::Body { channel: ch, data: got.message.body.clone() }.encode(&mut buf);
+                    let _ = state.writer.send_message(WriterMessage::WriteBytes(buf));
                 } else {
                     write_method(
                         state,
@@ -791,17 +827,22 @@ fn write_deliver(
     routing_key: String,
     message: &amqp_codec::ContentMessage,
 ) {
-    let _ = state.writer.send_message(WriterMessage::WriteFrame(Frame::Method {
-        channel: state.channel,
+    // P1-latency: pre-encode deliver + header + body into one buffer, send as
+    // a single WriteBytes message — reduces 3 actor hops + 3 syscalls to 1.
+    let ch = state.channel;
+    let mut buf = bytes::BytesMut::with_capacity(256 + message.body.len());
+    Frame::Method {
+        channel: ch,
         method: AmqpMethod::BasicDeliver(BasicDeliverArgs {
-            consumer_tag,
-            delivery_tag,
-            redelivered: false,
-            exchange,
-            routing_key,
+            consumer_tag, delivery_tag, redelivered: false, exchange, routing_key,
         }),
-    }));
-    write_content(state, message);
+    }.encode(&mut buf);
+    Frame::Header {
+        channel: ch, body_size: message.body.len() as u64,
+        properties: message.properties.clone(),
+    }.encode(&mut buf);
+    Frame::Body { channel: ch, data: message.body.clone() }.encode(&mut buf);
+    let _ = state.writer.send_message(WriterMessage::WriteBytes(buf));
 }
 
 fn write_content(state: &mut ChannelState, message: &amqp_codec::ContentMessage) {

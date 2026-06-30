@@ -12,4 +12,6 @@
 
 # SDD scratch
 /.superpowers/
+./data
+./test-data
 

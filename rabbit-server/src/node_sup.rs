@@ -125,6 +125,8 @@ pub async fn serve_listener(
             Ok((sock, peer)) => {
                 conn_id += 1;
                 info!(conn_id, %peer, "connection accepted");
+                // P0-latency: disable Nagle's algorithm for low-latency small-frame delivery.
+                let _ = sock.set_nodelay(true);
                 let (read_half, write_half) = sock.into_split();
                 let broker = broker.clone();
                 let users = users.clone();
