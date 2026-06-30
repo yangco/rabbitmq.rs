@@ -12,7 +12,7 @@ use ractor::{Actor, ActorProcessingErr, ActorRef};
 use tracing::debug;
 
 use crate::channel::ChannelMessage;
-use crate::queue_policy::{Overflow, QueuePolicy};
+use crate::queue_policy::QueuePolicy;
 
 /// Server-internal message id (independent of the per-channel delivery_tag).
 pub type MsgId = u64;

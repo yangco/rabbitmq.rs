@@ -7,7 +7,7 @@ use ractor::Actor;
 use tracing::info;
 use tracing_subscriber::EnvFilter;
 
-use rabbit_server::node_sup::{NodeSup, NodeSupArgs, NodeSupMessage, DEFAULT_BIND};
+use rabbit_server::node_sup::{NodeSup, NodeSupArgs, NodeSupMessage};
 
 #[tokio::main]
 async fn main() {

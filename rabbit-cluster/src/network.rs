@@ -96,7 +96,7 @@ pub struct ClusterClient {
 impl RaftNetworkFactory<ClusterConfig> for ClusterTransport {
     type Network = ClusterClient;
 
-    async fn new_client(&mut self, target: NodeId, node: &BasicNode) -> Self::Network {
+    async fn new_client(&mut self, _target: NodeId, node: &BasicNode) -> Self::Network {
         ClusterClient {
             addr: node.addr.clone(),
         }

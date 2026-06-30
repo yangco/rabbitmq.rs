@@ -9,7 +9,9 @@
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
+#[cfg(test)]
+use std::path::Path;
 
 use memmap2::MmapMut;
 
@@ -236,12 +238,12 @@ impl SegmentStore {
         // For old segments (no longer mmap'd), reopen + sync_all.
         for seg in dirty {
             if seg != self.current_seg {
-                if let Ok(mut f) = OpenOptions::new().write(true).open(self.msg_path(seg)) {
+                if let Ok(f) = OpenOptions::new().write(true).open(self.msg_path(seg)) {
                     let _ = f.sync_all();
                 }
             }
             // .idx files are always file-based.
-            if let Ok(mut f) = OpenOptions::new().write(true).open(self.idx_path(seg)) {
+            if let Ok(f) = OpenOptions::new().write(true).open(self.idx_path(seg)) {
                 let _ = f.sync_all();
             }
         }
@@ -448,7 +450,6 @@ impl BackingQueue for SegmentStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashMap;
 
     fn props() -> BasicProperties {
         BasicProperties::default()

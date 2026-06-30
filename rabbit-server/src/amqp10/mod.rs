@@ -13,17 +13,16 @@ use std::collections::HashMap;
 
 use amqp10_codec::frame::{decode_header, encode_frame, extract_body, TYPE_AMQP};
 use amqp10_codec::performative::{self, desc, Performative, Role};
-use amqp10_codec::types::{decode, encode, Value};
+use amqp10_codec::types::{decode, Value};
 use ractor::ActorRef;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncReadExt;
 use tokio::net::tcp::OwnedReadHalf;
-use tracing::{debug, error, info, warn};
+use tracing::{debug, info, warn};
 
 use crate::broker::SharedBroker;
 use crate::auth_store::SharedUserStore;
 use crate::connection::writer::WriterMessage;
 use crate::connection::reader::ReaderMessage;
-use crate::queue::{Consumer, QueueMessage};
 
 /// Entry point from the 0-9-1 reader when it detects AMQP 1.0 header.
 /// This is a no-op placeholder; the real work happens in run_amqp10_read_loop.
@@ -144,6 +143,7 @@ pub async fn run_amqp10_read_loop(
 
 /// AMQP 1.0 connection + session + link state.
 #[derive(Default)]
+#[allow(dead_code)] // fields reserved for full AMQP 1.0 link/session semantics
 struct Amqp10State {
     /// Connection opened?
     opened: bool,
@@ -158,6 +158,7 @@ struct Amqp10State {
 }
 
 #[derive(Default)]
+#[allow(dead_code)] // populated on Attach; read once full link flow is wired
 struct LinkState {
     name: String,
     role: Option<Role>,

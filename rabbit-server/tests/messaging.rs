@@ -1026,7 +1026,7 @@ async fn basic_recover_requeues_unacked() {
     c.publish("", "rq", b"msg").await;
     // Receive delivery but don't ack.
     let d = c.recv_frame().await;
-    let tag = match d { Frame::Method { method: AmqpMethod::BasicDeliver(a), .. } => a.delivery_tag, _ => panic!("deliver") };
+    let _tag = match d { Frame::Method { method: AmqpMethod::BasicDeliver(a), .. } => a.delivery_tag, _ => panic!("deliver") };
     let _ = c.recv_frame().await; // header
     let _ = c.recv_frame().await; // body
     // Basic.Recover → requeue → re-deliver.

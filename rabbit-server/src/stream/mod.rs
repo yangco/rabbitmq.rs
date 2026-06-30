@@ -35,7 +35,7 @@ type StreamLog = Vec<(u64, Vec<u8>)>;
 
 /// A live subscriber: its cursor + a channel to push Deliver frames back to the
 /// owning connection's writer task.
-struct LiveSubscriber {
+pub(crate) struct LiveSubscriber {
     stream: String,
     next_offset: u64,
     credit: u16,
@@ -55,7 +55,7 @@ pub struct StreamState {
     pub offsets: RwLock<HashMap<(String, String), u64>>,
     /// Global subscriber registry: subscription_id → live subscriber. Shared so
     /// a publish on one connection can deliver to a subscriber on another.
-    pub subscribers: Mutex<HashMap<u8, LiveSubscriber>>,
+    pub(crate) subscribers: Mutex<HashMap<u8, LiveSubscriber>>,
 }
 
 pub type SharedStreamState = Arc<StreamState>;
@@ -398,7 +398,7 @@ async fn process_command(
             if !owned_subscriptions.contains(&sub_id) {
                 owned_subscriptions.push(sub_id);
             }
-            let mut out = vec![Frame::response(
+            let out = vec![Frame::response(
                 cmd::SUBSCRIBE,
                 command::encode_simple_response(corr, code::OK),
             )];

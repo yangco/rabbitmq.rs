@@ -414,7 +414,7 @@ impl Channel {
                         .unacked
                         .iter()
                         .filter(|(&t, _)| t <= delivery_tag)
-                        .map(|(t, (q, m))| (q.clone(), *m))
+                        .map(|(_t, (q, m))| (q.clone(), *m))
                         .collect()
                 } else {
                     state
@@ -843,22 +843,6 @@ fn write_deliver(
     }.encode(&mut buf);
     Frame::Body { channel: ch, data: message.body.clone() }.encode(&mut buf);
     let _ = state.writer.send_message(WriterMessage::WriteBytes(buf));
-}
-
-fn write_content(state: &mut ChannelState, message: &amqp_codec::ContentMessage) {
-    let _ = state
-        .writer
-        .send_message(WriterMessage::WriteFrame(Frame::Header {
-            channel: state.channel,
-            body_size: message.body.len() as u64,
-            properties: message.properties.clone(),
-        }));
-    let _ = state
-        .writer
-        .send_message(WriterMessage::WriteFrame(Frame::Body {
-            channel: state.channel,
-            data: message.body.clone(),
-        }));
 }
 
 fn parse_exchange_type(s: &str) -> Option<ExchangeType> {

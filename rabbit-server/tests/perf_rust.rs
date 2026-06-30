@@ -16,7 +16,6 @@ use rabbit_server::broker::Broker;
 use rabbit_server::node_sup::serve_listener;
 use rabbit_server::auth_store;
 use rabbitmq_common::AMQP_PROTOCOL_HEADER;
-use rabbitmq_common::ExchangeType;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
@@ -30,9 +29,6 @@ impl Client {
         let mut b = Vec::new();
         frame.encode(&mut b);
         self.sock.write_all(&b).await.unwrap();
-    }
-    async fn send_raw(&mut self, bytes: &[u8]) {
-        self.sock.write_all(bytes).await.unwrap();
     }
     async fn recv(&mut self) -> Frame {
         loop {

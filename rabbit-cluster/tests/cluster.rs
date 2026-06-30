@@ -3,12 +3,7 @@
 //! Tests Raft metadata replication: declare on one node → visible on another
 //! after Raft consensus.
 
-use std::sync::Arc;
-
-use openraft::BasicNode;
-use rabbit_cluster::{
-    create_single_node, ClusterConfig, MemStore, MetaRequest, NodeId, Raft,
-};
+use rabbit_cluster::{create_single_node, MetaRequest, NodeId, Raft};
 
 /// Wait for a Raft node to become leader (timeout 5s).
 async fn wait_for_leader(raft: &Raft) -> NodeId {

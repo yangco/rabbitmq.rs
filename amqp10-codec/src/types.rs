@@ -3,8 +3,7 @@
 //! 对位: deps/amqp10_common (Erlang) + deps/rabbitmq_codegen/amqp-1.0/.
 //! AMQP 1.0 §2.2 Type Encoding.
 
-use bytes::{Buf, BufMut};
-use std::collections::BTreeMap;
+use bytes::BufMut;
 
 /// Errors during AMQP 1.0 type decoding.
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]

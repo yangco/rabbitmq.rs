@@ -8,7 +8,9 @@ use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::PathBuf;
 
-use amqp_codec::domain::{read_table, write_table, FieldTable, FieldValue};
+use amqp_codec::domain::{read_table, write_table, FieldTable};
+#[cfg(test)]
+use amqp_codec::domain::FieldValue;
 use bytes::{BufMut, BytesMut};
 use rabbitmq_common::ExchangeType;
 
@@ -167,7 +169,7 @@ impl MetaWal {
 
     /// Batch-fsync the WAL file. Called periodically by the broker (P9).
     pub fn sync(&self) -> std::io::Result<()> {
-        if let Ok(mut f) = OpenOptions::new().write(true).open(&self.path) {
+        if let Ok(f) = OpenOptions::new().write(true).open(&self.path) {
             let _ = f.sync_all();
         }
         Ok(())

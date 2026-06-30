@@ -10,7 +10,6 @@
 //! This reduces TCP syscalls dramatically under high throughput.
 
 use std::io;
-use std::sync::Arc;
 use std::time::Duration;
 
 use amqp_codec::frame::Frame;
@@ -18,7 +17,6 @@ use bytes::BytesMut;
 use ractor::{Actor, ActorProcessingErr, ActorRef};
 use tokio::io::AsyncWriteExt;
 use tokio::net::tcp::OwnedWriteHalf;
-use tracing::debug;
 
 /// Messages accepted by the connection writer.
 pub enum WriterMessage {

@@ -3,7 +3,7 @@
 //! 对位: deps/amqp10_common/include/amqp10_types.hrl + deps/rabbit/src/rabbit_amqp_session.erl.
 //! AMQP 1.0 §2.4 Connection + §2.5 Session + §2.6 Link.
 
-use crate::types::{decode, encode, DecodeError, Value};
+use crate::types::{encode, DecodeError, Value};
 
 /// Descriptor codes for AMQP 1.0 performatives (AMQP 1.0 §2.4-2.7).
 pub mod desc {
