@@ -96,8 +96,47 @@ impl QuorumStateMachine {
                 self.config = config;
                 ApplyOutcome::Ok
             }
-            // Task 2.6: Return / Discard implement requeue + dead-letter here.
-            QuorumCommand::Return { .. } | QuorumCommand::Discard { .. } => ApplyOutcome::Ok,
+            // Task 2.6: Return (requeue to own-priority tail + delivery_count
+            // increment + delivery_limit DLX) and Discard (reject → DLX).
+            QuorumCommand::Return { consumer, msg_ids } => {
+                let co = self.checked_out.entry(consumer).or_default();
+                let limit = self.config.delivery_limit.map(|l| l as u64);
+                for id in msg_ids {
+                    let Some(mut m) = co.remove(&id) else {
+                        continue;
+                    };
+                    // The ONLY place delivery_count increments. 对位: rabbit_fifo Return.
+                    m.delivery_count += 1;
+                    if limit.map(|l| m.delivery_count > l).unwrap_or(false) {
+                        self.dead_letter.push((m, "delivery_limit".into()));
+                        return ApplyOutcome::DeadLettered {
+                            msg_id: id,
+                            reason: "delivery_limit".into(),
+                        };
+                    }
+                    // Restore one consumer credit (msg goes back to the queue).
+                    self.consumers
+                        .entry(consumer)
+                        .or_default()
+                        .credit = self
+                        .consumers
+                        .entry(consumer)
+                        .or_default()
+                        .credit
+                        .saturating_add(1);
+                    self.buckets.requeue_tail(m);
+                }
+                ApplyOutcome::Ok
+            }
+            QuorumCommand::Discard { consumer, msg_ids } => {
+                let co = self.checked_out.entry(consumer).or_default();
+                for id in msg_ids {
+                    if let Some(m) = co.remove(&id) {
+                        self.dead_letter.push((m, "rejected".into()));
+                    }
+                }
+                ApplyOutcome::Ok
+            }
         }
     }
 
@@ -108,14 +147,15 @@ impl QuorumStateMachine {
         if cs.credit == 0 {
             return ApplyOutcome::Ok;
         }
-        let Some(mut msg) = self.buckets.pop() else {
+        let Some(msg) = self.buckets.pop() else {
             return ApplyOutcome::Ok;
         };
         cs.credit -= 1;
-        // `redelivered` reflects prior failed deliveries (Return) — checked
-        // before this delivery's own increment. 对位: rabbit_fifo delivery_count.
+        // `redelivered` reflects prior failed deliveries (Return). The global
+        // invariant is: `delivery_count` increments ONLY inside `Return` —
+        // never here. A deliver→return cycle must count exactly once.
+        // 对位: rabbit_fifo delivery_count.
         let redelivered = msg.delivery_count > 0;
-        msg.delivery_count += 1;
         let id = msg.id;
         let priority = msg.priority;
         self.checked_out
@@ -264,6 +304,73 @@ mod tests {
         );
         assert_eq!(sm.dead_letter.len(), 1);
         assert_eq!(sm.buckets.len(), 1, "fresh high-priority msg must remain");
+    }
+
+    #[test]
+    fn return_requeues_to_priority_tail_and_increments_count() {
+        let mut sm = QuorumStateMachine::new(cfg());
+        sm.apply(QuorumCommand::Enqueue {
+            enqueuer: 1,
+            seq: 1,
+            msg: msg(1, 5),
+        });
+        sm.apply(QuorumCommand::Enqueue {
+            enqueuer: 1,
+            seq: 2,
+            msg: msg(2, 5),
+        });
+        sm.apply(QuorumCommand::Checkout {
+            consumer: 1,
+            credit: 10,
+        });
+        sm.deliver_one(1); // delivers msg id 1
+        sm.deliver_one(1); // delivers msg id 2
+        // Return id 1 → requeue to TAIL (behind nothing, since id 2 is checked out).
+        sm.apply(QuorumCommand::Return {
+            consumer: 1,
+            msg_ids: vec![1],
+        });
+        // Next delivery must be id 1 again, now redelivered=true.
+        let o = sm.deliver_one(1);
+        assert!(matches!(
+            o,
+            ApplyOutcome::Delivered {
+                msg_id: 1,
+                redelivered: true,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn delivery_limit_dead_letters_after_exceeding() {
+        let cfg = QueueConfig {
+            max_priority: Some(9),
+            delivery_limit: Some(2),
+            ..Default::default()
+        };
+        let mut sm = QuorumStateMachine::new(cfg);
+        sm.apply(QuorumCommand::Enqueue {
+            enqueuer: 1,
+            seq: 1,
+            msg: msg(1, 5),
+        });
+        sm.apply(QuorumCommand::Checkout {
+            consumer: 1,
+            credit: 10,
+        });
+        for _ in 0..3 {
+            sm.deliver_one(1);
+            sm.apply(QuorumCommand::Return {
+                consumer: 1,
+                msg_ids: vec![1],
+            });
+        }
+        // After exceeding limit (2), the msg should be dead-lettered, not re-enqueued.
+        assert!(sm
+            .dead_letter
+            .iter()
+            .any(|(m, r)| m.id == 1 && r == "delivery_limit"));
     }
 
     #[test]
