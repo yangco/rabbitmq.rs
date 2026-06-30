@@ -245,9 +245,13 @@ impl Actor for Queue {
         // queues. 对位 RabbitMQ msg_store persister.
         if state.backing.is_some() {
             let sync_ref = timer_ref;
+            let sync_ms: u64 = std::env::var("RABBITMQ_RS_SYNC_INTERVAL_MS")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(200);
             tokio::spawn(async move {
                 let mut ticker =
-                    tokio::time::interval(std::time::Duration::from_millis(200));
+                    tokio::time::interval(std::time::Duration::from_millis(sync_ms));
                 ticker.tick().await; // skip immediate first tick
                 loop {
                     ticker.tick().await;

@@ -11,6 +11,8 @@ use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
+use memmap2::MmapMut;
+
 use amqp_codec::generated::BasicProperties;
 
 /// Server-internal message id (per-queue monotonic).
@@ -61,14 +63,23 @@ pub struct SegmentStore {
     ack_counts: HashMap<u32, u32>,
     /// Segments with un-fsync'd writes (for batch sync).
     dirty_segments: std::collections::HashSet<u32>,
+    /// mmap'd .msg file for the current segment.
+    msg_mmap: Option<MmapMut>,
+    /// Underlying .msg file handle (for set_len / remap).
+    msg_file: Option<File>,
+    /// Current capacity of the mmap'd region (bytes).
+    msg_cap: u64,
 }
+
+/// Initial size pre-allocated for each .msg segment file (1 MiB).
+const MSG_FILE_INITIAL_SIZE: u64 = 1 << 20;
 
 impl SegmentStore {
     /// Create a fresh store for `dir` (the queue's directory). Existing files
     /// are appended to; use [`SegmentStore::open`] to recover instead.
     pub fn create(dir: PathBuf) -> std::io::Result<Self> {
         std::fs::create_dir_all(&dir)?;
-        Ok(SegmentStore {
+        let mut store = SegmentStore {
             dir,
             current_seg: 0,
             seg_entries: 0,
@@ -77,7 +88,56 @@ impl SegmentStore {
             total_counts: HashMap::new(),
             ack_counts: HashMap::new(),
             dirty_segments: std::collections::HashSet::new(),
-        })
+            msg_mmap: None,
+            msg_file: None,
+            msg_cap: 0,
+        };
+        store.ensure_msg_mmap()?;
+        Ok(store)
+    }
+
+    /// Ensure the current segment's .msg file is mmap'd. Allocates or extends
+    /// the file to MSG_FILE_INITIAL_SIZE if needed.
+    fn ensure_msg_mmap(&mut self) -> std::io::Result<()> {
+        let seg = self.current_seg;
+        let path = self.msg_path(seg);
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .open(&path)?;
+        let len = file.metadata()?.len();
+        let cap = if len < MSG_FILE_INITIAL_SIZE {
+            file.set_len(MSG_FILE_INITIAL_SIZE)?;
+            MSG_FILE_INITIAL_SIZE
+        } else {
+            len
+        };
+        let mmap = unsafe { MmapMut::map_mut(&file)? };
+        self.msg_mmap = Some(mmap);
+        self.msg_file = Some(file);
+        self.msg_cap = cap;
+        Ok(())
+    }
+
+    /// Extend the current segment's .msg file + remap if the write would
+    /// exceed the current capacity.
+    fn maybe_extend_msg(&mut self, needed: u64) -> std::io::Result<()> {
+        if self.current_offset + needed <= self.msg_cap {
+            return Ok(());
+        }
+        // Flush old mmap, extend file, remap.
+        if let Some(mmap) = self.msg_mmap.take() {
+            mmap.flush()?;
+        }
+        let new_cap = (self.msg_cap * 2).max(self.current_offset + needed);
+        if let Some(file) = &self.msg_file {
+            file.set_len(new_cap)?;
+            let mmap = unsafe { MmapMut::map_mut(file)? };
+            self.msg_mmap = Some(mmap);
+            self.msg_cap = new_cap;
+        }
+        Ok(())
     }
 
     fn msg_path(&self, seg: u32) -> PathBuf {
@@ -89,14 +149,25 @@ impl SegmentStore {
 
     fn ensure_segment(&mut self) -> std::io::Result<()> {
         if self.seg_entries >= SEGMENT_MAX_ENTRIES {
+            // Flush + close old mmap before rolling.
+            self.flush_msg_mmap()?;
             self.current_seg += 1;
             self.seg_entries = 0;
             self.current_offset = 0;
+            self.ensure_msg_mmap()?;
         }
         Ok(())
     }
 
-    /// Append a message record + index entry, fsyncing per publish.
+    /// Flush the current mmap to disk (msync async).
+    fn flush_msg_mmap(&mut self) -> std::io::Result<()> {
+        if let Some(mmap) = &self.msg_mmap {
+            mmap.flush()?;
+        }
+        Ok(())
+    }
+
+    /// Append a message record + index entry via mmap.
     pub fn append(
         &mut self,
         msg_id: MsgId,
@@ -112,24 +183,26 @@ impl SegmentStore {
         let props_bytes = &props_buf[..];
 
         let record_len =
-            8 + 4 + props_bytes.len() as u32 + 4 + body.len() as u32; // msg_id + props_len + props + body_len + body
+            8 + 4 + props_bytes.len() as u32 + 4 + body.len() as u32;
+        let total_write = 4 + record_len as u64; // len prefix + record
+
+        // Ensure the mmap is large enough.
+        self.maybe_extend_msg(total_write)?;
 
         let offset = self.current_offset;
-        // Append the .msg record.
-        let mut msg_file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(self.msg_path(seg))?;
-        msg_file.write_all(&record_len.to_be_bytes())?; // len:u32 (not strictly needed for append, kept for future partial-GC)
-        msg_file.write_all(&msg_id.to_be_bytes())?;
-        msg_file.write_all(&(props_bytes.len() as u32).to_be_bytes())?;
-        msg_file.write_all(props_bytes)?;
-        msg_file.write_all(&(body.len() as u32).to_be_bytes())?;
-        msg_file.write_all(body)?;
-        msg_file.flush()?;
-        // No per-publish fsync — batch sync runs periodically (P9).
+        // Write directly to the mmap'd region — no syscall per write.
+        if let Some(mmap) = &mut self.msg_mmap {
+            let buf = &mut mmap[offset as usize..(offset + total_write) as usize];
+            let mut pos = 0usize;
+            buf[pos..pos+4].copy_from_slice(&record_len.to_be_bytes()); pos += 4;
+            buf[pos..pos+8].copy_from_slice(&msg_id.to_be_bytes()); pos += 8;
+            buf[pos..pos+4].copy_from_slice(&(props_bytes.len() as u32).to_be_bytes()); pos += 4;
+            buf[pos..pos+props_bytes.len()].copy_from_slice(props_bytes); pos += props_bytes.len();
+            buf[pos..pos+4].copy_from_slice(&(body.len() as u32).to_be_bytes()); pos += 4;
+            buf[pos..pos+body.len()].copy_from_slice(body);
+        }
 
-        // Append the .idx entry (state = 0 available).
+        // Append the .idx entry (still via file write — random-access later).
         let slot = self.seg_entries as u64;
         let mut idx_file = OpenOptions::new()
             .create(true)
@@ -137,14 +210,13 @@ impl SegmentStore {
             .open(self.idx_path(seg))?;
         idx_file.write_all(&msg_id.to_be_bytes())?;
         idx_file.write_all(&offset.to_be_bytes())?;
-        idx_file.write_all(&[0u8])?; // state available
+        idx_file.write_all(&[0u8])?;
         idx_file.flush()?;
-        // No per-publish fsync — batch sync runs periodically (P9).
 
         self.locations.insert(msg_id, (seg, slot));
         *self.total_counts.entry(seg).or_insert(0) += 1;
         self.seg_entries += 1;
-        self.current_offset += 4 + record_len as u64;
+        self.current_offset += total_write;
         self.dirty_segments.insert(seg);
         Ok(())
     }
@@ -154,16 +226,21 @@ impl SegmentStore {
         self.locations.len()
     }
 
-    /// Batch-fsync all dirty segment files. Called periodically by the queue
-    /// actor (every ~200ms). 对位 RabbitMQ msg_store persister.
+    /// Batch-flush all dirty segments. Uses mmap flush (msync) for the current
+    /// segment .msg and file sync_all for .idx + old segments. 对位 RabbitMQ
+    /// msg_store persister.
     pub fn sync(&mut self) -> std::io::Result<()> {
         let dirty = std::mem::take(&mut self.dirty_segments);
+        // Flush the current mmap'd segment first.
+        self.flush_msg_mmap()?;
+        // For old segments (no longer mmap'd), reopen + sync_all.
         for seg in dirty {
-            // Reopen each file to sync_all. (Open-write-close per-op means no
-            // persistent handles; this is slightly wasteful but infrequent.)
-            if let Ok(mut f) = OpenOptions::new().write(true).open(self.msg_path(seg)) {
-                let _ = f.sync_all();
+            if seg != self.current_seg {
+                if let Ok(mut f) = OpenOptions::new().write(true).open(self.msg_path(seg)) {
+                    let _ = f.sync_all();
+                }
             }
+            // .idx files are always file-based.
             if let Ok(mut f) = OpenOptions::new().write(true).open(self.idx_path(seg)) {
                 let _ = f.sync_all();
             }
@@ -253,6 +330,9 @@ impl SegmentStore {
             total_counts: HashMap::new(),
             ack_counts: HashMap::new(),
             dirty_segments: std::collections::HashSet::new(),
+            msg_mmap: None,
+            msg_file: None,
+            msg_cap: 0,
         };
         let mut recovered = Vec::new();
 
@@ -302,6 +382,8 @@ impl SegmentStore {
         store.current_seg = max_seg_any.map(|m| m + 1).unwrap_or(0);
         store.seg_entries = 0;
         store.current_offset = 0;
+        // Initialize mmap for the fresh current segment.
+        store.ensure_msg_mmap()?;
         Ok((store, recovered))
     }
 }
