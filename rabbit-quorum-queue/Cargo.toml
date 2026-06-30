@@ -9,6 +9,7 @@ description = "Quorum queue: Raft-replicated FIFO/priority queue state machine"
 [dependencies]
 rabbitmq-common = { path = "../rabbitmq-common" }
 serde = { workspace = true }
+serde_json = { workspace = true }
 openraft = { version = "0.9.23", features = ["serde", "storage-v2"] }
 bytes = { workspace = true, features = ["serde"] }
 tokio = { workspace = true, features = ["sync"] }

@@ -3,8 +3,13 @@
 
 use crate::priority::PriorityBuckets;
 use crate::types::*;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
+/// Derives Serialize/Deserialize so Raft snapshots can capture and restore
+/// the live SM state (storage.rs). `Default` is intentionally absent — use
+/// `QuorumStateMachine::new(QueueConfig::default())` for the empty store.
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct QuorumStateMachine {
     pub config: QueueConfig,
     pub buckets: PriorityBuckets,
@@ -17,7 +22,7 @@ pub struct QuorumStateMachine {
     pub dead_letter: Vec<(Msg, String)>,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ConsumerState {
     pub delivery_count: u64, // baseline; per-msg count lives on the msg
     pub credit: u16,
@@ -93,6 +98,17 @@ impl QuorumStateMachine {
                 ApplyOutcome::Ok
             }
             QuorumCommand::UpdateConfig { config } => {
+                // Rebuild buckets at the new max_priority, preserving existing
+                // queued messages in FIFO-within-priority order. Without this,
+                // an Enqueue whose priority exceeds the previous bucket count
+                // would index out of bounds. 对位: rabbit_fifo_pq resize on config.
+                let mut new_buckets = PriorityBuckets::new(config.max_priority.unwrap_or(0));
+                for q in self.buckets.buckets.iter() {
+                    for m in q {
+                        new_buckets.push(m.clone());
+                    }
+                }
+                self.buckets = new_buckets;
                 self.config = config;
                 ApplyOutcome::Ok
             }

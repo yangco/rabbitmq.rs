@@ -5,8 +5,13 @@
 //! the highest non-empty priority first.
 
 use crate::types::*;
+use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 
+/// Round-trips through serde for Raft snapshots. `Default` (empty, no
+/// buckets) is used only when deserializing a snapshot into a freshly
+/// constructed SM; real bucket counts come from the serialized payload.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct PriorityBuckets {
     pub buckets: Vec<VecDeque<Msg>>,
     pub bitmap: u64,

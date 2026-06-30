@@ -3,8 +3,9 @@
 
 pub mod priority;
 pub mod state;
+pub mod storage;
 pub mod types;
-// pub mod storage;   // Task 3.x
 // pub mod raft_node; // Task 4.x
 
+pub use storage::{QuorumRaft, QuorumStore, QuorumTypeConfig};
 pub use types::*;

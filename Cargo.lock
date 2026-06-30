@@ -1183,6 +1183,7 @@ dependencies = [
  "openraft",
  "rabbitmq-common",
  "serde",
+ "serde_json",
  "tempfile",
  "tokio",
  "tracing",
