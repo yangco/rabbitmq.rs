@@ -29,6 +29,9 @@ pub struct Broker {
     data_dir: Option<DataDir>,
     /// Optional Raft handle for cluster mode (P11). None = standalone.
     pub raft: Option<rabbit_cluster::Raft>,
+    /// Process-wide registry of per-quorum-queue Raft handles, keyed by queue
+    /// name. Inbound quorum RPCs dispatch through it (`node_rpc::serve_node_rpc`).
+    pub quorum_registry: crate::node_rpc::QuorumRaftRegistry,
 }
 
 impl Default for Broker {
@@ -39,6 +42,7 @@ impl Default for Broker {
             meta_wal: None,
             data_dir: None,
             raft: None,
+            quorum_registry: crate::node_rpc::new_quorum_registry(),
         }
     }
 }
@@ -63,6 +67,7 @@ impl Broker {
             meta_wal: Some(MetaWal::new(data_dir.meta_wal())),
             data_dir: Some(data_dir),
             raft: None,
+            quorum_registry: crate::node_rpc::new_quorum_registry(),
         })))
     }
 

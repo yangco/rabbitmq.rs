@@ -179,6 +179,10 @@ impl QuorumStateMachine {
                     .collect();
                 ApplyOutcome::DeadLetters(entries)
             }
+            QuorumCommand::Failover => {
+                self.requeue_checked_out_for_failover();
+                ApplyOutcome::Ok
+            }
         }
     }
 

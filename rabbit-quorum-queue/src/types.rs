@@ -76,6 +76,12 @@ pub enum QuorumCommand {
     /// `DeadLetters(vec![])`. This is a replicated command so expiry is durable
     /// across leader failover.
     ExpireAndDrain,
+    /// Leader-change failover: return every checked-out message to its priority
+    /// bucket tail WITHOUT incrementing `delivery_count` (对位: rabbit_fifo
+    /// `return_all` DeliveryFailed=false path). Submitted by the host actor on
+    /// leader-gain so the new leader can re-deliver the old leader's outstanding
+    /// messages. Replicated so followers stay consistent.
+    Failover,
 }
 
 /// A dead-lettered message ready for DLX routing by the host actor. The

@@ -29,7 +29,13 @@ async fn main() {
           stream_enabled = config.stream_enabled,
           "starting rabbitmq.rs");
 
-    // P11: cluster mode — if RABBITMQ_RS_NODE_ID is set, start Raft.
+    // Process-wide per-quorum-queue raft registry. Shared between the broker
+    // (actors register here) and the unified node-RPC server (dispatches
+    // inbound quorum RPCs from here).
+    let quorum_registry = rabbit_server::node_rpc::new_quorum_registry();
+
+    // P11: cluster mode — if RABBITMQ_RS_NODE_ID is set, start the metadata
+    // Raft group on the unified node-RPC listener.
     //
     // Seed boot: `RABBITMQ_RS_NODE_ID` only → initialize a single-member group.
     // Joiner boot: `RABBITMQ_RS_JOIN_TARGET=<mgmt-addr>` also set → start
@@ -41,17 +47,21 @@ async fn main() {
             .unwrap_or_else(|_| "0.0.0.0:5673".to_string());
         let joining = std::env::var("RABBITMQ_RS_JOIN_TARGET").is_ok();
         info!(node_id, %cluster_bind, joining, "cluster mode: starting Raft");
+        // Metadata RPCs ride the unified node-RPC listener via MetaFactory.
+        let factory = rabbit_server::node_rpc::MetaFactory;
         let build = if joining {
-            rabbit_cluster::create_joining_node(node_id, cluster_bind.clone()).await
+            rabbit_cluster::create_joining_node_with(node_id, factory).await
         } else {
-            rabbit_cluster::create_single_node(node_id, cluster_bind.clone()).await
+            rabbit_cluster::create_single_node_with(node_id, cluster_bind.clone(), factory).await
         };
         match build {
             Ok((raft, _store)) => {
-                // Spawn cluster RPC server so peers can reach this node.
+                // Spawn the unified node-RPC server so peers can reach this
+                // node for both metadata and per-quorum-queue RPCs.
                 let raft_clone = raft.clone();
+                let reg = quorum_registry.clone();
                 tokio::spawn(async move {
-                    rabbit_cluster::network::serve_cluster_rpc(&cluster_bind, raft_clone).await;
+                    rabbit_server::node_rpc::serve_node_rpc(&cluster_bind, Some(raft_clone), reg).await;
                 });
                 Some(raft)
             }
@@ -67,7 +77,7 @@ async fn main() {
     let (sup_ref, handle) = Actor::spawn(
         None,
         NodeSup,
-        NodeSupArgs { bind, data_dir, raft },
+        NodeSupArgs { bind, data_dir, raft, quorum_registry },
     )
     .await
     .expect("failed to start NodeSup");

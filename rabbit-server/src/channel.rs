@@ -275,6 +275,7 @@ impl Channel {
                         .unwrap_or(1);
                     let addr = std::env::var("RABBITMQ_RS_RAFT_ADDR")
                         .unwrap_or_else(|_| "127.0.0.1:0".into());
+                    let registry = state.broker.read().unwrap().quorum_registry.clone();
                     match Actor::spawn(
                         None,
                         crate::quorum::QuorumQueue,
@@ -284,6 +285,7 @@ impl Channel {
                             policy,
                             node_id,
                             addr,
+                            registry,
                         },
                     )
                     .await

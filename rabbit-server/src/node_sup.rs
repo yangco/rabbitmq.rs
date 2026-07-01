@@ -31,6 +31,9 @@ pub struct NodeSupArgs {
     pub data_dir: crate::storage::DataDir,
     /// Optional Raft handle for cluster mode (P11). None = standalone.
     pub raft: Option<rabbit_cluster::Raft>,
+    /// Process-wide per-quorum-queue raft registry. Shared with the unified
+    /// node-RPC server (`main.rs`) so inbound quorum RPCs dispatch correctly.
+    pub quorum_registry: crate::node_rpc::QuorumRaftRegistry,
 }
 
 /// Top-level supervisor actor.
@@ -58,6 +61,10 @@ impl Actor for NodeSup {
         if let Some(ref raft) = raft {
             broker.write().unwrap().raft = Some(raft.clone());
         }
+        // Use the process-wide quorum registry (shared with the node-RPC server
+        // spawned in `main`) so per-quorum-queue actors register where inbound
+        // RPCs are dispatched.
+        broker.write().unwrap().quorum_registry = args.quorum_registry;
 
         // Load unified config.
         let config = crate::config::Config::load();

@@ -11,6 +11,7 @@ use std::io::Cursor;
 use std::ops::RangeBounds;
 use std::sync::Arc;
 
+use openraft::network::RaftNetworkFactory;
 use openraft::storage::{LogFlushed, LogState, RaftLogReader, RaftLogStorage, RaftSnapshotBuilder, RaftStateMachine, Snapshot, SnapshotMeta};
 use openraft::{declare_raft_types, Entry, EntryPayload, LogId, OptionalSend, StorageError, StoredMembership, Vote};
 use rabbit_core::metadata::{Exchange, Metadata, QueueMeta};
@@ -277,24 +278,29 @@ pub use network::{ClusterClient, ClusterTransport, serve_cluster_rpc};
 
 // ---- Helpers ----
 
-/// Build a Raft instance backed by `MemStore` + the real `ClusterTransport`,
-/// without initializing membership. Shared by seed and joining node paths.
-async fn build_node(node_id: NodeId) -> Result<(Raft, MemStore), Box<dyn std::error::Error + Send + Sync>> {
+/// Build a Raft instance backed by `MemStore` + a caller-supplied network
+/// factory, without initializing membership. Shared by seed and joining paths.
+async fn build_node_with<N: RaftNetworkFactory<ClusterConfig>>(
+    node_id: NodeId,
+    network: N,
+) -> Result<(Raft, MemStore), Box<dyn std::error::Error + Send + Sync>> {
     let config = Arc::new(openraft::Config {
         heartbeat_interval: 500, election_timeout_min: 1500, election_timeout_max: 3000, ..Default::default()
     }.validate().unwrap());
     let store = MemStore::new();
-    let network = ClusterTransport::new();
     let raft = Raft::new(node_id, config, network, store.clone(), store.clone()).await
         .map_err(|e| format!("Raft::new failed: {e:?}"))?;
     Ok((raft, store))
 }
 
-/// Bootstrap a seed node: build the Raft instance and initialize it as a
-/// single-member cluster (self-elects leader). Use for the first node of a
-/// cluster, or a standalone single node.
-pub async fn create_single_node(node_id: NodeId, addr: String) -> Result<(Raft, MemStore), Box<dyn std::error::Error + Send + Sync>> {
-    let (raft, store) = build_node(node_id).await?;
+/// Bootstrap a seed node with a caller-supplied network factory: build + initialize
+/// a single-member cluster. Use for the first node of a cluster or a standalone node.
+pub async fn create_single_node_with<N: RaftNetworkFactory<ClusterConfig>>(
+    node_id: NodeId,
+    addr: String,
+    network: N,
+) -> Result<(Raft, MemStore), Box<dyn std::error::Error + Send + Sync>> {
+    let (raft, store) = build_node_with(node_id, network).await?;
     let mut members = BTreeMap::new();
     members.insert(node_id, Node { addr });
     raft.initialize(members).await
@@ -302,7 +308,22 @@ pub async fn create_single_node(node_id: NodeId, addr: String) -> Result<(Raft, 
     Ok((raft, store))
 }
 
-/// Build a joining node: same as `create_single_node` but WITHOUT `initialize`.
+/// Build a joining node with a caller-supplied network factory (no `initialize`).
+pub async fn create_joining_node_with<N: RaftNetworkFactory<ClusterConfig>>(
+    node_id: NodeId,
+    network: N,
+) -> Result<(Raft, MemStore), Box<dyn std::error::Error + Send + Sync>> {
+    build_node_with(node_id, network).await
+}
+
+/// Bootstrap a seed node with the default `ClusterTransport`: build the Raft
+/// instance and initialize it as a single-member cluster (self-elects leader).
+/// Use for the first node of a cluster, or a standalone single node.
+pub async fn create_single_node(node_id: NodeId, addr: String) -> Result<(Raft, MemStore), Box<dyn std::error::Error + Send + Sync>> {
+    create_single_node_with(node_id, addr, ClusterTransport::new()).await
+}
+
+/// Build a joining node with the default `ClusterTransport` (no `initialize`).
 ///
 /// The seed node adds this node via `add_learner` + `change_membership`; openraft
 /// then drives it to voter as it catches up. `addr` is unused here (the seed
@@ -310,7 +331,7 @@ pub async fn create_single_node(node_id: NodeId, addr: String) -> Result<(Raft, 
 /// `create_single_node`. 对位: openraft dynamic-membership join — joining nodes
 /// skip `initialize` and wait to be added by the seed.
 pub async fn create_joining_node(node_id: NodeId, _addr: String) -> Result<(Raft, MemStore), Box<dyn std::error::Error + Send + Sync>> {
-    build_node(node_id).await
+    create_joining_node_with(node_id, ClusterTransport::new()).await
 }
 
 // ---- Cluster status + join ----

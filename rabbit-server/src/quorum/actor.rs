@@ -32,6 +32,9 @@ pub struct QuorumQueueArgs {
     pub node_id: u64,
     /// Cluster bind addr (e.g. "127.0.0.1:0" for single-node).
     pub addr: String,
+    /// Process-wide per-quorum-queue raft registry. On multi-node bootstrap the
+    /// actor registers its raft handle here so inbound quorum RPCs reach it.
+    pub registry: crate::node_rpc::QuorumRaftRegistry,
 }
 
 /// Mutable host state. Mirrors the classic `QueueState` shape where it must
@@ -255,6 +258,84 @@ impl QuorumQueue {
             }
         }
     }
+
+    /// Bootstrap the per-quorum-queue raft group.
+    ///
+    /// Single-node (`broker.raft` is None): stub-network `bootstrap_single` —
+    /// the existing single-node test path, no peers.
+    ///
+    /// Multi-node (`broker.raft` is Some): read the cluster's current members
+    /// from the metadata raft. The lowest voter id seeds the group
+    /// (`bootstrap_group`); every other node joins (`join_group`, no
+    /// initialize) — deterministic, race-free. The handle is registered in the
+    /// process-wide registry so inbound quorum RPCs dispatch to it, and a
+    /// failover watcher re-queues `checked_out` on leader-gain.
+    async fn bootstrap_raft(
+        myself: &ActorRef<QueueMessage>,
+        args: &QuorumQueueArgs,
+    ) -> Result<rabbit_quorum_queue::QuorumRaft, ActorProcessingErr> {
+        let meta_raft = args.broker.read().unwrap().raft.clone();
+        let raft = match meta_raft {
+            Some(meta_raft) => {
+                let members: std::collections::BTreeMap<u64, rabbit_quorum_queue::storage::Node> =
+                    meta_raft
+                        .metrics()
+                        .borrow()
+                        .membership_config
+                        .membership()
+                        .nodes()
+                        .map(|(id, n)| (*id, n.clone()))
+                        .collect();
+                let min_voter = meta_raft
+                    .metrics()
+                    .borrow()
+                    .membership_config
+                    .membership()
+                    .voter_ids()
+                    .min();
+                let factory = crate::node_rpc::QuorumFactory {
+                    queue: args.name.clone(),
+                };
+                let qr = if min_voter == Some(args.node_id) {
+                    rabbit_quorum_queue::QuorumRaft::bootstrap_group(
+                        args.node_id,
+                        members,
+                        factory,
+                    )
+                    .await
+                } else {
+                    rabbit_quorum_queue::QuorumRaft::join_group(args.node_id, factory).await
+                };
+                let qr = qr.map_err(|e| {
+                    warn!(error = %e, "quorum raft bootstrap failed");
+                    ActorProcessingErr::from(e)
+                })?;
+                // Register so the unified node-RPC server can dispatch inbound
+                // quorum RPCs to this handle.
+                args.registry
+                    .write()
+                    .await
+                    .insert(args.name.clone(), qr.raft().clone());
+                // Failover watcher: on leader-gain, requeue checked-out and
+                // nudge the actor to pump redeliveries.
+                let raft_handle = qr.raft().clone();
+                let myself_clone = myself.clone();
+                tokio::spawn(async move {
+                    failover_watch(raft_handle, myself_clone).await;
+                });
+                qr
+            }
+            None => {
+                rabbit_quorum_queue::QuorumRaft::bootstrap_single(args.node_id, args.addr.clone())
+                    .await
+                    .map_err(|e| {
+                        warn!(error = %e, "quorum raft bootstrap failed");
+                        ActorProcessingErr::from(e)
+                    })?
+            }
+        };
+        Ok(raft)
+    }
 }
 
 impl Actor for QuorumQueue {
@@ -267,12 +348,7 @@ impl Actor for QuorumQueue {
         myself: ActorRef<Self::Msg>,
         args: QuorumQueueArgs,
     ) -> Result<Self::State, ActorProcessingErr> {
-        let raft = rabbit_quorum_queue::QuorumRaft::bootstrap_single(args.node_id, args.addr.clone())
-            .await
-            .map_err(|e| {
-                warn!(error = %e, "quorum raft bootstrap failed");
-                ActorProcessingErr::from(e)
-            })?;
+        let raft = Self::bootstrap_raft(&myself, &args).await?;
         // Seed the SM with the parsed config (priority / TTL / delivery_limit
         // / DLX). UpdateConfig also resizes the priority buckets.
         let config = config_from_policy(&args.policy);
@@ -555,7 +631,10 @@ impl Actor for QuorumQueue {
                 // The Sync tick is the trigger for TTL expiry + dead-letter
                 // drain: a replicated ExpireAndDrain command routes expired /
                 // discarded / delivery-limit-exceeded messages to the DLX.
+                // It also pumps deliveries — the failover watcher sends Sync
+                // on leader-gain so the new leader re-delivers re-queued msgs.
                 Self::drain_dead_letters(state).await;
+                Self::pump_deliveries(state).await;
             }
         }
         Ok(())
@@ -568,6 +647,37 @@ fn now_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_millis() as u64
+}
+
+/// Background failover watcher for one quorum-queue raft group.
+///
+/// Polls the raft metrics; on a Leader transition it submits a replicated
+/// `Failover` (requeues `checked_out` without bumping `delivery_count`) and
+/// sends the actor a `Sync` so it pumps redeliveries. The very first
+/// leader-gain of a fresh group is a no-op (checked_out is empty). Runs until
+/// the actor stops (the actor drops its handle on shutdown; the watcher
+/// best-effort exits when send_message fails).
+async fn failover_watch(
+    raft: openraft::Raft<rabbit_quorum_queue::storage::QuorumTypeConfig>,
+    myself: ActorRef<QueueMessage>,
+) {
+    let mut was_leader = false;
+    loop {
+        let is_leader = raft.metrics().borrow().state == openraft::ServerState::Leader;
+        if is_leader && !was_leader {
+            debug!("quorum leader-gain: requeuing checked-out via Failover");
+            let _ = raft
+                .client_write(rabbit_quorum_queue::QuorumCommand::Failover)
+                .await;
+            // Nudge the actor to pump redeliveries. Stop watching if the actor
+            // is gone.
+            if myself.send_message(QueueMessage::Sync).is_err() {
+                break;
+            }
+        }
+        was_leader = is_leader;
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
 }
 
 #[cfg(test)]
