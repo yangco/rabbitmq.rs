@@ -17,6 +17,7 @@ use rabbit_server::queue_policy::{QueuePolicy, QueueType};
 use rabbit_server::quorum::{QuorumQueue, QuorumQueueArgs};
 use std::time::Duration;
 
+#[allow(clippy::field_reassign_with_default)]
 fn mk_msg(priority: Option<u8>) -> ContentMessage {
     let mut p = BasicProperties::default();
     p.priority = priority;
