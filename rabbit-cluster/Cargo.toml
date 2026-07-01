@@ -12,6 +12,7 @@ rabbitmq-common = { path = "../rabbitmq-common" }
 amqp-codec = { path = "../amqp-codec" }
 serde = { workspace = true }
 serde_json = "1"
+bincode = "1"
 openraft = { version = "0.9.23", features = ["serde", "storage-v2"] }
 
 tokio = { workspace = true, features = ["sync"] }
@@ -19,3 +20,4 @@ tracing.workspace = true
 
 [dev-dependencies]
 tempfile = "3"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["env-filter", "fmt", "smallvec", "std"] }

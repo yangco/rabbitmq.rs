@@ -12,9 +12,7 @@ use std::ops::RangeBounds;
 use std::sync::Arc;
 
 use openraft::storage::{LogFlushed, LogState, RaftLogReader, RaftLogStorage, RaftSnapshotBuilder, RaftStateMachine, Snapshot, SnapshotMeta};
-use openraft::network::{RaftNetwork, RaftNetworkFactory, RPCOption};
 use openraft::{declare_raft_types, Entry, EntryPayload, LogId, OptionalSend, StorageError, StoredMembership, Vote};
-use openraft::error::{InstallSnapshotError, RaftError, RPCError, Unreachable};
 use rabbit_core::metadata::{Exchange, Metadata, QueueMeta};
 use rabbitmq_common::ExchangeType;
 use serde::{Deserialize, Serialize};
@@ -268,67 +266,51 @@ impl RaftStateMachine<ClusterConfig> for MemStore {
     }
 }
 
-// ---- Network (stub; real TCP in T2) ----
+// ---- Network ----
+//
+// The real TCP `RaftNetwork` impl lives in `network.rs` (`ClusterTransport` +
+// `serve_cluster_rpc`). It is the factory passed to `Raft::new`; peer addresses
+// come from each membership entry's `BasicNode.addr`, so the factory needs no
+// per-node configuration. 对位: distributed Erlang's `net_tcp`.
 
-#[derive(Clone, Default)]
-pub struct ClusterNetwork;
-
-#[derive(Clone, Default)]
-pub struct ClusterNetClient;
-
-
-impl RaftNetworkFactory<ClusterConfig> for ClusterNetwork {
-    type Network = ClusterNetClient;
-    async fn new_client(&mut self, _target: NodeId, _node: &Node) -> Self::Network {
-        ClusterNetClient
-    }
-}
-
-
-impl RaftNetwork<ClusterConfig> for ClusterNetClient {
-    async fn append_entries(
-        &mut self,
-        _rpc: openraft::raft::AppendEntriesRequest<ClusterConfig>,
-        _option: RPCOption,
-    ) -> Result<openraft::raft::AppendEntriesResponse<NodeId>, RPCError<NodeId, Node, RaftError<NodeId>>> {
-        Err(RPCError::Unreachable(Unreachable::new(&any_error())))
-    }
-
-    async fn install_snapshot(
-        &mut self,
-        _rpc: openraft::raft::InstallSnapshotRequest<ClusterConfig>,
-        _option: RPCOption,
-    ) -> Result<openraft::raft::InstallSnapshotResponse<NodeId>, RPCError<NodeId, Node, RaftError<NodeId, InstallSnapshotError>>> {
-        Err(RPCError::Unreachable(Unreachable::new(&any_error())))
-    }
-
-    async fn vote(
-        &mut self,
-        _rpc: openraft::raft::VoteRequest<NodeId>,
-        _option: RPCOption,
-    ) -> Result<openraft::raft::VoteResponse<NodeId>, RPCError<NodeId, Node, RaftError<NodeId>>> {
-        Err(RPCError::Unreachable(Unreachable::new(&any_error())))
-    }
-}
-
-fn any_error() -> openraft::anyerror::AnyError {
-    openraft::anyerror::AnyError::error("stub network: unreachable")
-}
+pub use network::{ClusterClient, ClusterTransport, serve_cluster_rpc};
 
 // ---- Helpers ----
 
-pub async fn create_single_node(node_id: NodeId, addr: String) -> Result<(Raft, MemStore), Box<dyn std::error::Error + Send + Sync>> {
+/// Build a Raft instance backed by `MemStore` + the real `ClusterTransport`,
+/// without initializing membership. Shared by seed and joining node paths.
+async fn build_node(node_id: NodeId) -> Result<(Raft, MemStore), Box<dyn std::error::Error + Send + Sync>> {
     let config = Arc::new(openraft::Config {
         heartbeat_interval: 500, election_timeout_min: 1500, election_timeout_max: 3000, ..Default::default()
     }.validate().unwrap());
     let store = MemStore::new();
-    let raft = Raft::new(node_id, config, ClusterNetwork, store.clone(), store.clone()).await
+    let network = ClusterTransport::new();
+    let raft = Raft::new(node_id, config, network, store.clone(), store.clone()).await
         .map_err(|e| format!("Raft::new failed: {e:?}"))?;
+    Ok((raft, store))
+}
+
+/// Bootstrap a seed node: build the Raft instance and initialize it as a
+/// single-member cluster (self-elects leader). Use for the first node of a
+/// cluster, or a standalone single node.
+pub async fn create_single_node(node_id: NodeId, addr: String) -> Result<(Raft, MemStore), Box<dyn std::error::Error + Send + Sync>> {
+    let (raft, store) = build_node(node_id).await?;
     let mut members = BTreeMap::new();
     members.insert(node_id, Node { addr });
     raft.initialize(members).await
         .map_err(|e| format!("Raft::initialize failed: {e:?}"))?;
     Ok((raft, store))
+}
+
+/// Build a joining node: same as `create_single_node` but WITHOUT `initialize`.
+///
+/// The seed node adds this node via `add_learner` + `change_membership`; openraft
+/// then drives it to voter as it catches up. `addr` is unused here (the seed
+/// holds it in the membership entry); kept for signature symmetry with
+/// `create_single_node`. 对位: openraft dynamic-membership join — joining nodes
+/// skip `initialize` and wait to be added by the seed.
+pub async fn create_joining_node(node_id: NodeId, _addr: String) -> Result<(Raft, MemStore), Box<dyn std::error::Error + Send + Sync>> {
+    build_node(node_id).await
 }
 
 // ---- Cluster status + join ----

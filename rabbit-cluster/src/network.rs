@@ -1,8 +1,16 @@
 //! Cluster inter-node TCP transport for Raft RPCs.
 //!
-//! 对位: distributed Erlang's net_tcp + rabbit_peer_discovery. Each node
-//! listens on a cluster port (:5673). Raft RPCs are serialized as JSON over
-//! a short-lived TCP connection (request → response → close).
+//! 对位: distributed Erlang's `net_tcp` + `rabbit_peer_discovery`. Each node
+//! listens on a cluster port (:5673). Raft RPCs are framed over a short-lived
+//! TCP connection: request → response → close.
+//!
+//! Wire format: `[len:4 BE][bincode(payload)]` in both directions.
+//!
+//! We use **bincode**, not JSON: openraft's `Membership::nodes` is a
+//! `BTreeMap<NodeId, Node>`, and `serde_json` stringifies its integer keys
+//! (producing `{"1": {...}}`) then fails to parse them back into `u64` on the
+//! receiving side — every `append_entries` would round-trip as `Unreachable`.
+//! bincode preserves integer types exactly, so the map round-trips.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -24,21 +32,21 @@ use crate::{ClusterConfig, NodeId};
 
 /// Wire envelope for Raft RPCs over TCP.
 #[derive(Serialize, Deserialize, Debug)]
-#[serde(tag = "type")]
 enum RpcMessage {
-    AppendEntries { rpc: AppendEntriesRequest<ClusterConfig> },
-    Vote { rpc: VoteRequest<u64> },
-    InstallSnapshot { rpc: InstallSnapshotRequest<ClusterConfig> },
+    AppendEntries(AppendEntriesRequest<ClusterConfig>),
+    Vote(VoteRequest<NodeId>),
+    InstallSnapshot(InstallSnapshotRequest<ClusterConfig>),
 }
 
-/// Wire envelope for Raft RPC responses.
+/// Wire envelope for Raft RPC responses over TCP.
 #[derive(Serialize, Deserialize, Debug)]
-#[serde(untagged)]
 enum RpcReply {
-    AppendEntries(serde_json::Value),
-    Vote(serde_json::Value),
-    InstallSnapshot(serde_json::Value),
-    Error { error: String },
+    AppendEntries(AppendEntriesResponse<NodeId>),
+    Vote(VoteResponse<NodeId>),
+    InstallSnapshot(InstallSnapshotResponse<NodeId>),
+    /// The local Raft rejected the RPC (returned `Err`). Forwarded as a string
+    /// so the caller surfaces it as an unreachable/transport error.
+    Error(String),
 }
 
 /// Shared cluster state: node addresses + the local Raft handle.
@@ -113,13 +121,14 @@ fn net_err_snap<E: std::fmt::Display>(e: E) -> RPCError<u64, BasicNode, RaftErro
     RPCError::Unreachable(Unreachable::new(&err))
 }
 
-async fn rpc_roundtrip(addr: &str, msg: &RpcMessage) -> Result<serde_json::Value, String> {
+/// Send one framed bincode request and return the framed bincode reply.
+async fn rpc_roundtrip(addr: &str, msg: &RpcMessage) -> Result<RpcReply, String> {
     let mut stream = TcpStream::connect(addr)
         .await
         .map_err(|e| format!("connect to {addr} failed: {e}"))?;
 
-    // Write: 4-byte len + JSON payload.
-    let payload = serde_json::to_vec(msg).map_err(|e| format!("serialize: {e}"))?;
+    // Write: 4-byte len + bincode payload.
+    let payload = bincode::serialize(msg).map_err(|e| format!("serialize: {e}"))?;
     let len = payload.len() as u32;
     stream
         .write_all(&len.to_be_bytes())
@@ -131,7 +140,7 @@ async fn rpc_roundtrip(addr: &str, msg: &RpcMessage) -> Result<serde_json::Value
         .map_err(|e| format!("write body: {e}"))?;
     stream.flush().await.map_err(|e| format!("flush: {e}"))?;
 
-    // Read: 4-byte len + JSON response.
+    // Read: 4-byte len + bincode response.
     let mut len_buf = [0u8; 4];
     stream
         .read_exact(&mut len_buf)
@@ -144,11 +153,7 @@ async fn rpc_roundtrip(addr: &str, msg: &RpcMessage) -> Result<serde_json::Value
         .await
         .map_err(|e| format!("read body: {e}"))?;
 
-    let reply: RpcReply = serde_json::from_slice(&resp_buf).map_err(|e| format!("deserialize: {e}"))?;
-    match reply {
-        RpcReply::Error { error } => Err(error),
-        other => Ok(serde_json::to_value(&other).unwrap_or_default()),
-    }
+    bincode::deserialize(&resp_buf).map_err(|e| format!("deserialize reply: {e}"))
 }
 
 impl RaftNetwork<ClusterConfig> for ClusterClient {
@@ -157,10 +162,11 @@ impl RaftNetwork<ClusterConfig> for ClusterClient {
         rpc: AppendEntriesRequest<ClusterConfig>,
         _option: RPCOption,
     ) -> Result<AppendEntriesResponse<u64>, RPCError<u64, BasicNode, RaftError<u64>>> {
-        let reply = rpc_roundtrip(&self.addr, &RpcMessage::AppendEntries { rpc })
-            .await
-            .map_err(net_err)?;
-        serde_json::from_value(reply).map_err(net_err)
+        match rpc_roundtrip(&self.addr, &RpcMessage::AppendEntries(rpc)).await {
+            Ok(RpcReply::AppendEntries(resp)) => Ok(resp),
+            Ok(other) => Err(net_err(format!("unexpected reply: {other:?}"))),
+            Err(e) => Err(net_err(e)),
+        }
     }
 
     async fn install_snapshot(
@@ -168,10 +174,11 @@ impl RaftNetwork<ClusterConfig> for ClusterClient {
         rpc: InstallSnapshotRequest<ClusterConfig>,
         _option: RPCOption,
     ) -> Result<InstallSnapshotResponse<u64>, RPCError<u64, BasicNode, RaftError<u64, InstallSnapshotError>>> {
-        let reply = rpc_roundtrip(&self.addr, &RpcMessage::InstallSnapshot { rpc })
-            .await
-            .map_err(net_err_snap)?;
-        serde_json::from_value(reply).map_err(net_err_snap)
+        match rpc_roundtrip(&self.addr, &RpcMessage::InstallSnapshot(rpc)).await {
+            Ok(RpcReply::InstallSnapshot(resp)) => Ok(resp),
+            Ok(other) => Err(net_err_snap(format!("unexpected reply: {other:?}"))),
+            Err(e) => Err(net_err_snap(e)),
+        }
     }
 
     async fn vote(
@@ -179,10 +186,11 @@ impl RaftNetwork<ClusterConfig> for ClusterClient {
         rpc: VoteRequest<u64>,
         _option: RPCOption,
     ) -> Result<VoteResponse<u64>, RPCError<u64, BasicNode, RaftError<u64>>> {
-        let reply = rpc_roundtrip(&self.addr, &RpcMessage::Vote { rpc })
-            .await
-            .map_err(net_err)?;
-        serde_json::from_value(reply).map_err(net_err)
+        match rpc_roundtrip(&self.addr, &RpcMessage::Vote(rpc)).await {
+            Ok(RpcReply::Vote(resp)) => Ok(resp),
+            Ok(other) => Err(net_err(format!("unexpected reply: {other:?}"))),
+            Err(e) => Err(net_err(e)),
+        }
     }
 }
 
@@ -228,38 +236,26 @@ async fn handle_rpc(
     let len = u32::from_be_bytes(len_buf) as usize;
     let mut buf = vec![0u8; len];
     stream.read_exact(&mut buf).await?;
-    let msg: RpcMessage = serde_json::from_slice(&buf)?;
+    let msg: RpcMessage = bincode::deserialize(&buf)?;
 
     // Process + build reply.
     let reply = match msg {
-        RpcMessage::AppendEntries { rpc } => {
-            match raft.append_entries(rpc).await {
-                Ok(resp) => serde_json::to_value(&resp)?,
-                Err(e) => serde_json::to_value(&RpcReply::Error {
-                    error: format!("{e:?}"),
-                })?,
-            }
-        }
-        RpcMessage::Vote { rpc } => {
-            match raft.vote(rpc).await {
-                Ok(resp) => serde_json::to_value(&resp)?,
-                Err(e) => serde_json::to_value(&RpcReply::Error {
-                    error: format!("{e:?}"),
-                })?,
-            }
-        }
-        RpcMessage::InstallSnapshot { rpc } => {
-            match raft.install_snapshot(rpc).await {
-                Ok(resp) => serde_json::to_value(&resp)?,
-                Err(e) => serde_json::to_value(&RpcReply::Error {
-                    error: format!("{e:?}"),
-                })?,
-            }
-        }
+        RpcMessage::AppendEntries(rpc) => match raft.append_entries(rpc).await {
+            Ok(resp) => RpcReply::AppendEntries(resp),
+            Err(e) => RpcReply::Error(format!("{e:?}")),
+        },
+        RpcMessage::Vote(rpc) => match raft.vote(rpc).await {
+            Ok(resp) => RpcReply::Vote(resp),
+            Err(e) => RpcReply::Error(format!("{e:?}")),
+        },
+        RpcMessage::InstallSnapshot(rpc) => match raft.install_snapshot(rpc).await {
+            Ok(resp) => RpcReply::InstallSnapshot(resp),
+            Err(e) => RpcReply::Error(format!("{e:?}")),
+        },
     };
 
     // Write response.
-    let payload = serde_json::to_vec(&reply)?;
+    let payload = bincode::serialize(&reply)?;
     let resp_len = payload.len() as u32;
     stream.write_all(&resp_len.to_be_bytes()).await?;
     stream.write_all(&payload).await?;
