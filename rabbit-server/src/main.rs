@@ -51,10 +51,11 @@ async fn main() {
         info!(node_id, %cluster_bind, joining, "cluster mode: starting Raft");
         // Metadata RPCs ride the unified node-RPC listener via MetaFactory.
         let factory = rabbit_server::node_rpc::MetaFactory;
+        let meta_dir = data_dir.cluster_dir();
         let build = if joining {
-            rabbit_cluster::create_joining_node_with(node_id, factory).await
+            rabbit_cluster::create_joining_node_with(node_id, factory, Some(meta_dir)).await
         } else {
-            rabbit_cluster::create_single_node_with(node_id, cluster_bind.clone(), factory).await
+            rabbit_cluster::create_single_node_with(node_id, cluster_bind.clone(), factory, Some(meta_dir)).await
         };
         match build {
             Ok((raft, store)) => {

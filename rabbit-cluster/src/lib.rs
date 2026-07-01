@@ -120,11 +120,27 @@ impl RaftSnapshotBuilder<ClusterConfig> for MetaSnapshotBuilder {
     }
 }
 
-// ---- In-memory store ----
+// ---- In-memory store (optionally disk-backed) ----
 
 #[derive(Clone)]
 pub struct MemStore {
     inner: Arc<tokio::sync::RwLock<MemStoreInner>>,
+    /// Persistence dir (`<data>/cluster/`). None = pure in-memory. When Some,
+    /// the log + vote + committed + last_purged persist to `<dir>/store.json`;
+    /// on reopen the SM rebuilds by replaying the log (the source of truth),
+    /// so the materialized `Metadata` (which carries a non-serde FieldTable)
+    /// never needs to be serialized.
+    dir: Option<std::path::PathBuf>,
+}
+
+/// Persistable subset of [`MemStoreInner`] — everything except the SM, which
+/// is rebuilt from the log on reopen.
+#[derive(Serialize, Deserialize)]
+struct MemPersisted {
+    log: Vec<Entry<ClusterConfig>>,
+    last_purged: Option<LogId<NodeId>>,
+    committed: Option<LogId<NodeId>>,
+    vote: Option<Vote<NodeId>>,
 }
 
 #[derive(Default)]
@@ -137,7 +153,59 @@ struct MemStoreInner {
 }
 
 impl MemStore {
-    pub fn new() -> Self { Self { inner: Arc::new(tokio::sync::RwLock::new(MemStoreInner::default())) } }
+    pub fn new() -> Self {
+        Self { inner: Arc::new(tokio::sync::RwLock::new(MemStoreInner::default())), dir: None }
+    }
+
+    /// Open (or create) a disk-backed store. Existing log + bookkeeping load
+    /// from `<dir>/store.json`; the SM replays the log to rebuild metadata.
+    pub fn open(dir: std::path::PathBuf) -> std::io::Result<Self> {
+        let path = dir.join("store.json");
+        let inner = match std::fs::read(&path) {
+            Ok(bytes) => {
+                let p: MemPersisted = serde_json::from_slice(&bytes)
+                    .map_err(|e| std::io::Error::other(format!("decode {}: {e}", path.display())))?;
+                let mut sm = MetaStateMachine::default();
+                for entry in &p.log {
+                    match &entry.payload {
+                        EntryPayload::Blank => {}
+                        EntryPayload::Normal(req) => { sm.apply_meta(req); }
+                        EntryPayload::Membership(m) => {
+                            sm.last_membership = StoredMembership::new(Some(entry.log_id), m.clone());
+                        }
+                    }
+                    sm.last_applied = Some(entry.log_id);
+                }
+                MemStoreInner { log: p.log, last_purged: p.last_purged, committed: p.committed, vote: p.vote, sm }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                std::fs::create_dir_all(&dir)?;
+                MemStoreInner::default()
+            }
+            Err(e) => return Err(e),
+        };
+        Ok(Self { inner: Arc::new(tokio::sync::RwLock::new(inner)), dir: Some(dir) })
+    }
+
+    fn persist_locked(inner: &MemStoreInner, dir: &Option<std::path::PathBuf>) {
+        let Some(dir) = dir else { return };
+        let data = MemPersisted {
+            log: inner.log.clone(),
+            last_purged: inner.last_purged,
+            committed: inner.committed,
+            vote: inner.vote,
+        };
+        let bytes = match serde_json::to_vec(&data) {
+            Ok(b) => b,
+            Err(e) => { tracing::warn!(error = %e, "meta store: encode failed"); return; }
+        };
+        let tmp = dir.join("store.json.tmp");
+        let final_path = dir.join("store.json");
+        if let Err(e) = std::fs::write(&tmp, &bytes).and_then(|_| std::fs::rename(&tmp, &final_path)) {
+            tracing::warn!(error = %e, "meta store: persist failed");
+        }
+    }
+
     pub async fn get_meta(&self) -> Metadata { self.inner.read().await.sm.meta.clone() }
     pub async fn get_queue_primaries(&self) -> BTreeMap<String, NodeId> { self.inner.read().await.sm.queue_primaries.clone() }
     /// Queue name → replicated queue type ("classic" | "quorum").
@@ -204,13 +272,19 @@ impl RaftLogStorage<ClusterConfig> for MemStore {
         MemLogReader { inner: self.inner.clone() }
     }
     async fn save_vote(&mut self, vote: &Vote<NodeId>) -> Result<(), StorageError<NodeId>> {
-        self.inner.write().await.vote = Some(*vote); Ok(())
+        let mut inner = self.inner.write().await;
+        inner.vote = Some(*vote);
+        Self::persist_locked(&inner, &self.dir);
+        Ok(())
     }
     async fn read_vote(&mut self) -> Result<Option<Vote<NodeId>>, StorageError<NodeId>> {
         Ok(self.inner.read().await.vote)
     }
     async fn save_committed(&mut self, committed: Option<LogId<NodeId>>) -> Result<(), StorageError<NodeId>> {
-        self.inner.write().await.committed = committed; Ok(())
+        let mut inner = self.inner.write().await;
+        inner.committed = committed;
+        Self::persist_locked(&inner, &self.dir);
+        Ok(())
     }
     async fn read_committed(&mut self) -> Result<Option<LogId<NodeId>>, StorageError<NodeId>> {
         Ok(self.inner.read().await.committed)
@@ -224,14 +298,21 @@ impl RaftLogStorage<ClusterConfig> for MemStore {
             if idx >= inner.log.len() { inner.log.resize(idx + 1, entry.clone()); }
             inner.log[idx] = entry;
         }
+        Self::persist_locked(&inner, &self.dir);
         callback.log_io_completed(Ok(()));
         Ok(())
     }
     async fn truncate(&mut self, log_id: LogId<NodeId>) -> Result<(), StorageError<NodeId>> {
-        self.inner.write().await.log.truncate(log_id.index as usize); Ok(())
+        let mut inner = self.inner.write().await;
+        inner.log.truncate(log_id.index as usize);
+        Self::persist_locked(&inner, &self.dir);
+        Ok(())
     }
     async fn purge(&mut self, log_id: LogId<NodeId>) -> Result<(), StorageError<NodeId>> {
-        self.inner.write().await.last_purged = Some(log_id); Ok(())
+        let mut inner = self.inner.write().await;
+        inner.last_purged = Some(log_id);
+        Self::persist_locked(&inner, &self.dir);
+        Ok(())
     }
 }
 
@@ -290,28 +371,37 @@ pub use network::{ClusterClient, ClusterTransport, serve_cluster_rpc};
 async fn build_node_with<N: RaftNetworkFactory<ClusterConfig>>(
     node_id: NodeId,
     network: N,
+    meta_dir: Option<std::path::PathBuf>,
 ) -> Result<(Raft, MemStore), Box<dyn std::error::Error + Send + Sync>> {
     let config = Arc::new(openraft::Config {
         heartbeat_interval: 500, election_timeout_min: 1500, election_timeout_max: 3000, ..Default::default()
     }.validate().unwrap());
-    let store = MemStore::new();
+    let store = match meta_dir {
+        Some(d) => MemStore::open(d)?,
+        None => MemStore::new(),
+    };
     let raft = Raft::new(node_id, config, network, store.clone(), store.clone()).await
         .map_err(|e| format!("Raft::new failed: {e:?}"))?;
     Ok((raft, store))
 }
 
 /// Bootstrap a seed node with a caller-supplied network factory: build + initialize
-/// a single-member cluster. Use for the first node of a cluster or a standalone node.
+/// a single-member cluster. `meta_dir` persists the raft log across restart.
 pub async fn create_single_node_with<N: RaftNetworkFactory<ClusterConfig>>(
     node_id: NodeId,
     addr: String,
     network: N,
+    meta_dir: Option<std::path::PathBuf>,
 ) -> Result<(Raft, MemStore), Box<dyn std::error::Error + Send + Sync>> {
-    let (raft, store) = build_node_with(node_id, network).await?;
-    let mut members = BTreeMap::new();
-    members.insert(node_id, Node { addr });
-    raft.initialize(members).await
-        .map_err(|e| format!("Raft::initialize failed: {e:?}"))?;
+    let store_was_empty = meta_dir.as_ref().map(|d| !d.join("store.json").exists()).unwrap_or(true);
+    let (raft, store) = build_node_with(node_id, network, meta_dir).await?;
+    // Initialize only on first boot; a reopened store already has the group.
+    if store_was_empty {
+        let mut members = BTreeMap::new();
+        members.insert(node_id, Node { addr });
+        raft.initialize(members).await
+            .map_err(|e| format!("Raft::initialize failed: {e:?}"))?;
+    }
     Ok((raft, store))
 }
 
@@ -319,15 +409,16 @@ pub async fn create_single_node_with<N: RaftNetworkFactory<ClusterConfig>>(
 pub async fn create_joining_node_with<N: RaftNetworkFactory<ClusterConfig>>(
     node_id: NodeId,
     network: N,
+    meta_dir: Option<std::path::PathBuf>,
 ) -> Result<(Raft, MemStore), Box<dyn std::error::Error + Send + Sync>> {
-    build_node_with(node_id, network).await
+    build_node_with(node_id, network, meta_dir).await
 }
 
 /// Bootstrap a seed node with the default `ClusterTransport`: build the Raft
 /// instance and initialize it as a single-member cluster (self-elects leader).
 /// Use for the first node of a cluster, or a standalone single node.
 pub async fn create_single_node(node_id: NodeId, addr: String) -> Result<(Raft, MemStore), Box<dyn std::error::Error + Send + Sync>> {
-    create_single_node_with(node_id, addr, ClusterTransport::new()).await
+    create_single_node_with(node_id, addr, ClusterTransport::new(), None).await
 }
 
 /// Build a joining node with the default `ClusterTransport` (no `initialize`).
@@ -338,7 +429,7 @@ pub async fn create_single_node(node_id: NodeId, addr: String) -> Result<(Raft, 
 /// `create_single_node`. 对位: openraft dynamic-membership join — joining nodes
 /// skip `initialize` and wait to be added by the seed.
 pub async fn create_joining_node(node_id: NodeId, _addr: String) -> Result<(Raft, MemStore), Box<dyn std::error::Error + Send + Sync>> {
-    create_joining_node_with(node_id, ClusterTransport::new()).await
+    create_joining_node_with(node_id, ClusterTransport::new(), None).await
 }
 
 // ---- Cluster status + join ----

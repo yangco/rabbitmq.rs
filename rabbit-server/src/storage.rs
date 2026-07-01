@@ -41,6 +41,10 @@ impl DataDir {
     pub fn quorum_dir(&self, queue: &str) -> PathBuf {
         self.root.join("quorum").join(queue)
     }
+    /// Metadata Raft persistence dir: `<root>/cluster/`.
+    pub fn cluster_dir(&self) -> PathBuf {
+        self.root.join("cluster")
+    }
     pub fn meta_wal(&self) -> PathBuf {
         self.root.join("meta.wal")
     }
