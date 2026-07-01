@@ -31,12 +31,6 @@ impl DataDir {
     pub fn new(root: PathBuf) -> Self {
         DataDir { root }
     }
-    pub fn queues_dir(&self) -> PathBuf {
-        self.root.join("queues")
-    }
-    pub fn queue_dir(&self, queue: &str) -> PathBuf {
-        self.queues_dir().join(queue)
-    }
     /// Per-quorum-queue Raft persistence dir: `<root>/quorum/<queue>/`.
     pub fn quorum_dir(&self, queue: &str) -> PathBuf {
         self.root.join("quorum").join(queue)

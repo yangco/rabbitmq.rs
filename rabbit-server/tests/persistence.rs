@@ -298,7 +298,7 @@ async fn recovery_does_not_grow_wal_or_lose_deletes() {
         // The durable declare already wrote DeclareExchange/Queue/Bind. Append
         // a DeleteQueue for "dq" and remove its dir.
         wal.append(&MetaOp::DeleteQueue { name: "dq".into() }).unwrap();
-        let _ = std::fs::remove_dir_all(data_dir.queue_dir("dq"));
+        let _ = std::fs::remove_dir_all(data_dir.quorum_dir("dq"));
     }
     // Instance 2: recover — "dq" must NOT come back.
     let addr = spawn_recovered(data_dir.clone()).await;

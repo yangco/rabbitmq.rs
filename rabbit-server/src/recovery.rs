@@ -8,12 +8,10 @@
 //! Async because recovered `Queue` actors must spawn on the main tokio runtime
 //! (a temporary runtime would be torn down and kill them).
 
-use rabbit_core::metadata::{Exchange, QueueMeta};
-use ractor::Actor;
+use rabbit_core::metadata::Exchange;
 use tracing::{info, warn};
 
 use crate::broker::{Broker, SharedBroker};
-use crate::queue::{Queue, QueueArgs};
 use crate::storage::{DataDir, MetaOp, MetaWal};
 
 /// Recover durable state into a fresh shared broker. Idempotent on an empty
@@ -53,14 +51,13 @@ pub async fn recover_into(broker: &SharedBroker, data_dir: &DataDir) -> std::io:
             }
             MetaOp::DeclareQueue {
                 name,
-                durable,
-                exclusive,
-                auto_delete,
+                durable: _,
+                exclusive: _,
+                auto_delete: _,
             } => {
-                // Disk-self-describing: a quorum queue leaves a `<data>/quorum/<name>/`
-                // dir (created by QuorumStore::open on first boot). If present,
-                // reopen it as a quorum queue (disk-backed SM survives restart);
-                // otherwise recover as a classic queue.
+                // Quorum is the only queue type. A quorum queue leaves a
+                // `<data>/quorum/<name>/` dir (created by QuorumStore::open on
+                // first boot); reopen it to recover its disk-backed SM.
                 if data_dir.quorum_dir(&name).exists() {
                     let node_id = std::env::var("RABBITMQ_RS_NODE_ID")
                         .ok()
@@ -73,10 +70,6 @@ pub async fn recover_into(broker: &SharedBroker, data_dir: &DataDir) -> std::io:
                     {
                         warn!(error = %e, queue = %name, "quorum queue recovery failed");
                     }
-                } else if let Err(e) =
-                    recover_queue(broker, data_dir, &name, durable, exclusive, auto_delete).await
-                {
-                    warn!(error = ?e, queue = %name, "queue recovery failed");
                 }
             }
             MetaOp::DeleteQueue { name } => {
@@ -98,56 +91,5 @@ pub async fn recover_into(broker: &SharedBroker, data_dir: &DataDir) -> std::io:
     }
     let n_queues = broker.read().unwrap().queue_actors.len();
     info!(recovered_queues = n_queues, "recovery complete");
-    Ok(())
-}
-
-/// Recover one durable queue: open its SegmentStore, re-enqueue live messages
-/// into a fresh Queue actor (on the main runtime), register it.
-async fn recover_queue(
-    broker: &SharedBroker,
-    data_dir: &DataDir,
-    name: &str,
-    durable: bool,
-    exclusive: bool,
-    auto_delete: bool,
-) -> std::io::Result<()> {
-    let dir = data_dir.queue_dir(name);
-    let (backing, recovered): (
-        Option<Box<dyn rabbit_queue_classic::BackingQueue>>,
-        Vec<rabbit_queue_classic::RecoveredMessage>,
-    ) = if durable {
-        let (store, recovered) = rabbit_queue_classic::SegmentStore::open(dir)?;
-        (Some(Box::new(store)), recovered)
-    } else {
-        (None, Vec::new())
-    };
-    let n = recovered.len();
-    let (queue_ref, _handle) = Actor::spawn(
-        None,
-        Queue,
-        QueueArgs {
-            backing,
-            recovered,
-            name: name.to_string(),
-            broker: broker.clone(),
-            auto_delete,
-            // Recovered queues get default policy; queue arguments (x-message-ttl
-            // etc.) are not yet persisted to meta.wal — a P6 limitation.
-            policy: Default::default(),
-        },
-    )
-    .await
-    .map_err(|e| std::io::Error::other(format!("spawn queue: {e}")))?;
-    // Recovery registers in-memory only — do NOT re-append to the WAL.
-    broker.write().unwrap().apply_queue(
-        QueueMeta {
-            name: name.to_string(),
-            durable,
-            exclusive,
-            auto_delete,
-        },
-        queue_ref,
-    );
-    info!(queue = %name, recovered_messages = n, "queue recovered");
     Ok(())
 }

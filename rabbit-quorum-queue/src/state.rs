@@ -195,7 +195,7 @@ impl QuorumStateMachine {
                 ApplyOutcome::Ok
             }
             QuorumCommand::CheckoutOne { no_ack } => match self.buckets.pop() {
-                Some(mut msg) => {
+                Some(msg) => {
                     let msg_id = msg.id;
                     let redelivered = msg.delivery_count > 0;
                     let exchange = msg.exchange.clone();

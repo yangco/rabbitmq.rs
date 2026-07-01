@@ -7,7 +7,6 @@ members = [
     "amqp10-codec",
     "stream-codec",
     "rabbit-core",
-    "rabbit-queue-classic",
     "rabbit-cluster",
     "rabbit-quorum-queue",
     "rabbit-server",

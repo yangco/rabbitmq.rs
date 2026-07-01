@@ -65,7 +65,7 @@ impl Broker {
 
     /// A shared broker backed by `data_dir` (durable entities persisted).
     pub fn shared_with_data(data_dir: DataDir) -> std::io::Result<SharedBroker> {
-        std::fs::create_dir_all(data_dir.queues_dir())?;
+        // Quorum queues create their own per-queue dirs via QuorumStore::open.
         Ok(Arc::new(RwLock::new(Broker {
             meta: Metadata::new(),
             queue_actors: HashMap::new(),
@@ -251,7 +251,7 @@ impl Broker {
             bindings.retain(|b| b.queue != name);
         }
         if let Some(d) = &self.data_dir {
-            let _ = std::fs::remove_dir_all(d.queue_dir(name));
+            let _ = std::fs::remove_dir_all(d.quorum_dir(name));
         }
     }
 
@@ -321,7 +321,7 @@ impl Broker {
         }
         if !was_durable {
             if let Some(d) = &self.data_dir {
-                let _ = std::fs::remove_dir_all(d.queue_dir(name));
+                let _ = std::fs::remove_dir_all(d.quorum_dir(name));
             }
         }
         Ok(())
