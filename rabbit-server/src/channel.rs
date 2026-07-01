@@ -25,7 +25,7 @@ use tracing::{debug, warn};
 use crate::broker::SharedBroker;
 use crate::connection::writer::WriterMessage;
 use crate::content::{ContentAssembler, PendingPublish};
-use crate::queue::{Consumer, GetResponse, MsgId, Queue, QueueArgs, QueueMessage};
+use crate::queue::{Consumer, GetResponse, MsgId, QueueMessage};
 
 /// Messages handled by a channel actor.
 pub enum ChannelMessage {
@@ -239,108 +239,58 @@ impl Channel {
                     );
                     return;
                 }
-                // Durable queues get a SegmentStore backing (fresh, empty here;
-                // recovery uses SegmentStore::open on startup).
-                let backing: Option<Box<dyn rabbit_queue_classic::BackingQueue>> = if durable {
-                    let dir = state
-                        .broker
-                        .read()
-                        .unwrap()
-                        .data_dir()
-                        .map(|d| d.queue_dir(&name));
-                    match dir {
-                        Some(d) => match rabbit_queue_classic::SegmentStore::create(d) {
-                            Ok(s) => Some(Box::new(s)),
-                            Err(e) => {
-                                warn!(error = ?e, "failed to create SegmentStore; queue non-durable");
-                                None
-                            }
-                        },
-                        None => None,
-                    }
-                } else {
-                    None
-                };
                 let policy = crate::queue_policy::QueuePolicy::parse(&arguments);
-                let queue_type = policy.queue_type;
+                // Quorum is the only queue type (classic removed). `x-queue-type=classic`
+                // is silently honored as quorum.
                 // Quorum queues do not support `exclusive` (对位 rabbit_quorum_queue
-                // rejects exclusive declares). Reject with PRECONDITION_FAILED.
-                if exclusive && queue_type == crate::queue_policy::QueueType::Quorum {
+                // rejects exclusive declares) → PRECONDITION_FAILED.
+                if exclusive {
                     write_method(
                         state,
                         AmqpMethod::ChannelClose(amqp_codec::generated::ChannelCloseArgs {
                             reply_code: 406,
-                            reply_text: "PRECONDITION_FAILED - exclusive queues are not supported for quorum queues".into(),
+                            reply_text: "PRECONDITION_FAILED - exclusive queues are not supported".into(),
                             class_id: 50,
                             method_id: 10,
                         }),
                     );
                     return;
                 }
-                let (queue_ref, _handle) = if policy.queue_type
-                    == crate::queue_policy::QueueType::Quorum
+                // Always spawn the raft-backed quorum actor. 对位: rabbit_amqqueue
+                // quorum-mode process spawn. node_id + addr from env (single-node
+                // default = node 1, ephemeral port).
+                let node_id = std::env::var("RABBITMQ_RS_NODE_ID")
+                    .ok()
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .unwrap_or(1);
+                let addr = std::env::var("RABBITMQ_RS_RAFT_ADDR")
+                    .unwrap_or_else(|_| "127.0.0.1:0".into());
+                let registry = state.broker.read().unwrap().quorum_registry.clone();
+                let (queue_ref, _handle) = match Actor::spawn(
+                    None,
+                    crate::quorum::QuorumQueue,
+                    crate::quorum::QuorumQueueArgs {
+                        name: name.clone(),
+                        broker: state.broker.clone(),
+                        policy,
+                        node_id,
+                        addr,
+                        registry,
+                    },
+                )
+                .await
                 {
-                    // Quorum queue: spawn the raft-backed actor instead of the
-                    // classic in-memory Queue. 对位: rabbit_amqqueue quorum-mode
-                    // process spawn. node_id + addr come from env (single-node
-                    // default = node 1, ephemeral port).
-                    let node_id = std::env::var("RABBITMQ_RS_NODE_ID")
-                        .ok()
-                        .and_then(|s| s.parse::<u64>().ok())
-                        .unwrap_or(1);
-                    let addr = std::env::var("RABBITMQ_RS_RAFT_ADDR")
-                        .unwrap_or_else(|_| "127.0.0.1:0".into());
-                    let registry = state.broker.read().unwrap().quorum_registry.clone();
-                    match Actor::spawn(
-                        None,
-                        crate::quorum::QuorumQueue,
-                        crate::quorum::QuorumQueueArgs {
-                            name: name.clone(),
-                            broker: state.broker.clone(),
-                            policy,
-                            node_id,
-                            addr,
-                            registry,
-                        },
-                    )
-                    .await
-                    {
-                        Ok(v) => v,
-                        Err(e) => {
-                            warn!(error = ?e, "failed to spawn quorum queue actor");
-                            return;
-                        }
-                    }
-                } else {
-                    match Actor::spawn(
-                        None,
-                        Queue,
-                        QueueArgs {
-                            backing,
-                            recovered: Vec::new(),
-                            name: name.clone(),
-                            broker: state.broker.clone(),
-                            auto_delete,
-                            policy,
-                        },
-                    )
-                    .await
-                    {
-                        Ok(v) => v,
-                        Err(e) => {
-                            warn!(error = ?e, "failed to spawn queue actor");
-                            return;
-                        }
+                    Ok(v) => v,
+                    Err(e) => {
+                        warn!(error = ?e, "failed to spawn quorum queue actor");
+                        return;
                     }
                 };
                 if let Some(raft) = &state.raft {
                     let _ = raft.client_write(rabbit_cluster::MetaRequest::DeclareQueue {
                         name: name.clone(), durable, exclusive, auto_delete,
-                        primary_node: 0, // P11: this node's id (T4 will set properly)
-                        queue_type: match queue_type {
-                            crate::queue_policy::QueueType::Quorum => "quorum".to_string(),
-                            crate::queue_policy::QueueType::Classic => "classic".to_string(),
-                        },
+                        primary_node: 0,
+                        queue_type: "quorum".to_string(),
                     }).await;
                 }
                 if let Err(e) = state.broker.write().unwrap().declare_queue(

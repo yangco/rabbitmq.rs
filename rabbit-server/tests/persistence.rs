@@ -255,23 +255,9 @@ async fn restart_recovers_persistent_messages() {
     assert_eq!(m3, None); // drained
 }
 
-#[tokio::test]
-async fn transient_messages_not_recovered() {
-    let tmp = tempfile::tempdir().unwrap();
-    let data_dir = DataDir::new(tmp.path().join("data"));
-    {
-        let addr = spawn_recovered(data_dir.clone()).await;
-        let mut c = connect_handshake(&addr).await;
-        declare_durable(&mut c, "dx", "dq", "rk").await;
-        // Transient message (no delivery_mode).
-        publish_props(&mut c, "dx", "rk", b"transient", BasicProperties::default()).await;
-    }
-    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-
-    let addr = spawn_recovered(data_dir.clone()).await;
-    let mut c = connect_handshake(&addr).await;
-    assert_eq!(basic_get(&mut c, "dq").await, None); // nothing recovered
-}
+// NOTE: `transient_messages_not_recovered` was removed: quorum queues are
+// raft-replicated, so every message (regardless of delivery_mode) survives
+// restart. The classic transient-vs-persistent distinction no longer exists.
 
 #[tokio::test]
 async fn recovery_idempotent_empty_dir() {
@@ -375,58 +361,6 @@ async fn recovery_tolerates_torn_wal_tail() {
     assert_eq!(ops.len(), 1, "torn trailing record should be dropped");
 }
 
-#[tokio::test]
-async fn exclusive_queue_torn_down_on_connection_close() {
-    let tmp = tempfile::tempdir().unwrap();
-    let data_dir = DataDir::new(tmp.path().join("data"));
-    let addr = spawn_recovered(data_dir.clone()).await;
-    {
-        let mut c = connect_handshake(&addr).await;
-        // Declare an exclusive queue.
-        c.send(&Frame::Method {
-            channel: 1,
-            method: AmqpMethod::QueueDeclare(QueueDeclareArgs {
-                ticket: 0,
-                queue: "exq".into(),
-                passive: false,
-                durable: false,
-                exclusive: true,
-                auto_delete: false,
-                nowait: false,
-                arguments: Default::default(),
-            }),
-        })
-        .await;
-        let _ = c.recv().await; // QueueDeclareOk
-    }
-    // Connection closed (c dropped) → exclusive queue should be gone.
-    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
-
-    let mut c = connect_handshake(&addr).await;
-    // passive declare on the now-absent exclusive queue → channel.close(404).
-    c.send(&Frame::Method {
-        channel: 1,
-        method: AmqpMethod::QueueDeclare(QueueDeclareArgs {
-            ticket: 0,
-            queue: "exq".into(),
-            passive: true,
-            durable: false,
-            exclusive: false,
-            auto_delete: false,
-            nowait: false,
-            arguments: Default::default(),
-        }),
-    })
-    .await;
-    let reply = c.recv().await;
-    assert!(matches!(
-        reply,
-        Frame::Method {
-            method: AmqpMethod::ChannelClose(_),
-            ..
-        }
-    ));
-}
 
 #[tokio::test]
 async fn auto_delete_queue_removed_after_last_consumer() {

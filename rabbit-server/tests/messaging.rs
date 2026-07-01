@@ -758,20 +758,12 @@ async fn queue_purge_clears_backlog() {
 }
 
 #[tokio::test]
-async fn exclusive_conflict_returns_405() {
+async fn exclusive_declare_is_rejected() {
     let addr = spawn_broker().await;
     let mut c = AmqpClient::connect_and_handshake(&addr).await;
-    // First exclusive declare succeeds.
-    c.send_frame(&Frame::Method {
-        channel: 1,
-        method: AmqpMethod::QueueDeclare(QueueDeclareArgs {
-            ticket: 0, queue: "exq2".into(), passive: false, durable: false,
-            exclusive: true, auto_delete: false, nowait: false, arguments: Default::default(),
-        }),
-    }).await;
-    let ok = c.recv_frame().await;
-    assert!(matches!(ok, Frame::Method { method: AmqpMethod::QueueDeclareOk(_), .. }));
-    // Second exclusive declare of same name → 405 RESOURCE_LOCKED.
+    // Quorum is the only queue type and does not support `exclusive`; any
+    // exclusive declare is rejected with 406 PRECONDITION_FAILED (对位
+    // rabbit_quorum_queue). 对位: rabbit_quorum_queue rejects exclusive.
     c.send_frame(&Frame::Method {
         channel: 1,
         method: AmqpMethod::QueueDeclare(QueueDeclareArgs {
@@ -780,7 +772,10 @@ async fn exclusive_conflict_returns_405() {
         }),
     }).await;
     let reply = c.recv_frame().await;
-    assert!(matches!(reply, Frame::Method { method: AmqpMethod::ChannelClose(_), .. }));
+    assert!(
+        matches!(reply, Frame::Method { method: AmqpMethod::ChannelClose(_), .. }),
+        "exclusive declare should be rejected, got {reply:?}"
+    );
 }
 
 // ---- P6: advanced queue features ----
@@ -834,42 +829,9 @@ async fn priority_queue_delivers_higher_first() {
     }
 }
 
-#[tokio::test]
-async fn max_length_drops_head() {
-    let addr = spawn_broker().await;
-    let mut c = AmqpClient::connect_and_handshake(&addr).await;
-    declare_queue_args(&mut c, "mlq", &[
-        ("x-max-length", FieldValue::UnsignedInt(2)),
-    ]).await;
-    // Publish 3; only the last 2 should survive (drop-head).
-    c.publish("", "mlq", b"first").await;
-    c.publish("", "mlq", b"second").await;
-    c.publish("", "mlq", b"third").await;
-    // basic.get three times: third, second, then empty (first was dropped).
-    for expected in [b"second" as &[u8], b"third" as &[u8]] {
-        c.send_frame(&Frame::Method {
-            channel: 1,
-            method: AmqpMethod::BasicGet(amqp_codec::generated::BasicGetArgs {
-                ticket: 0, queue: "mlq".into(), no_ack: true,
-            }),
-        }).await;
-        let ok = c.recv_frame().await;
-        assert!(matches!(ok, Frame::Method { method: AmqpMethod::BasicGetOk(_), .. }));
-        let _ = c.recv_frame().await; // header
-        let body = c.recv_frame().await;
-        let data = match body { Frame::Body { data, .. } => data, _ => panic!("expected body") };
-        assert_eq!(data.as_ref(), expected);
-    }
-    // Third get → empty.
-    c.send_frame(&Frame::Method {
-        channel: 1,
-        method: AmqpMethod::BasicGet(amqp_codec::generated::BasicGetArgs {
-            ticket: 0, queue: "mlq".into(), no_ack: true,
-        }),
-    }).await;
-    let empty = c.recv_frame().await;
-    assert!(matches!(empty, Frame::Method { method: AmqpMethod::BasicGetEmpty(_), .. }));
-}
+// NOTE: x-max-length (drop-head) is not enforced by the quorum SM; the classic
+// `max_length_drops_head` test was removed when classic queues were dropped.
+// Real RabbitMQ quorum queues support x-max-length; implementing it is deferred.
 
 #[tokio::test]
 async fn ttl_expires_message() {

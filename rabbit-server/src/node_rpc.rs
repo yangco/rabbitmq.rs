@@ -163,23 +163,42 @@ pub async fn submit_with_forward(
     cmd: rabbit_quorum_queue::QuorumCommand,
 ) -> Result<rabbit_quorum_queue::ApplyOutcome, String> {
     use openraft::ServerState;
-    let m = raft.raft().metrics().borrow().clone();
-    if m.state == ServerState::Leader {
-        return match raft.raft().client_write(cmd).await {
+    // Wait for the group to have a leader before submitting. This covers the
+    // post-bootstrap election window on a freshly-declared queue (single-node
+    // self-elects in ~1.5–3s; a write before that would otherwise hit "no
+    // leader" and be dropped). Bounded so a partitioned queue doesn't hang.
+    let (is_leader, leader_addr) = {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let m = raft.raft().metrics().borrow().clone();
+            if m.state == ServerState::Leader {
+                break (true, None);
+            }
+            if let Some(leader_id) = m.current_leader {
+                if let Some(addr) = m
+                    .membership_config
+                    .membership()
+                    .nodes()
+                    .find(|(id, _)| **id == leader_id)
+                    .map(|(_, n)| n.addr.clone())
+                {
+                    break (false, Some(addr));
+                }
+            }
+            if std::time::Instant::now() > deadline {
+                return Err("no leader elected within 5s".to_string());
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    };
+    if is_leader {
+        match raft.raft().client_write(cmd).await {
             Ok(resp) => Ok(resp.data),
             Err(e) => Err(format!("leader client_write failed: {e:?}")),
-        };
+        }
+    } else {
+        submit_via_node(&leader_addr.unwrap(), queue, cmd).await
     }
-    // Not the leader: forward to the current leader.
-    let leader_id = m.current_leader.ok_or_else(|| "no current leader".to_string())?;
-    let leader_addr = m
-        .membership_config
-        .membership()
-        .nodes()
-        .find(|(id, _)| **id == leader_id)
-        .map(|(_, n)| n.addr.clone())
-        .ok_or_else(|| format!("leader {leader_id} addr unknown in membership"))?;
-    submit_via_node(&leader_addr, queue, cmd).await
 }
 
 /// A `QuorumRaft` whose `submit` transparently forwards to the current leader
