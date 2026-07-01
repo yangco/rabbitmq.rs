@@ -262,6 +262,7 @@ impl Channel {
                     None
                 };
                 let policy = crate::queue_policy::QueuePolicy::parse(&arguments);
+                let queue_type = policy.queue_type;
                 let (queue_ref, _handle) = if policy.queue_type
                     == crate::queue_policy::QueueType::Quorum
                 {
@@ -322,6 +323,10 @@ impl Channel {
                     let _ = raft.client_write(rabbit_cluster::MetaRequest::DeclareQueue {
                         name: name.clone(), durable, exclusive, auto_delete,
                         primary_node: 0, // P11: this node's id (T4 will set properly)
+                        queue_type: match queue_type {
+                            crate::queue_policy::QueueType::Quorum => "quorum".to_string(),
+                            crate::queue_policy::QueueType::Classic => "classic".to_string(),
+                        },
                     }).await;
                 }
                 if let Err(e) = state.broker.write().unwrap().declare_queue(

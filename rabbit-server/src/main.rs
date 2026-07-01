@@ -33,6 +33,8 @@ async fn main() {
     // (actors register here) and the unified node-RPC server (dispatches
     // inbound quorum RPCs from here).
     let quorum_registry = rabbit_server::node_rpc::new_quorum_registry();
+    // Filled with the metadata raft's store when cluster mode boots below.
+    let mut broker_meta_store: Option<rabbit_cluster::MemStore> = None;
 
     // P11: cluster mode — if RABBITMQ_RS_NODE_ID is set, start the metadata
     // Raft group on the unified node-RPC listener.
@@ -55,7 +57,7 @@ async fn main() {
             rabbit_cluster::create_single_node_with(node_id, cluster_bind.clone(), factory).await
         };
         match build {
-            Ok((raft, _store)) => {
+            Ok((raft, store)) => {
                 // Spawn the unified node-RPC server so peers can reach this
                 // node for both metadata and per-quorum-queue RPCs.
                 let raft_clone = raft.clone();
@@ -63,6 +65,9 @@ async fn main() {
                 tokio::spawn(async move {
                     rabbit_server::node_rpc::serve_node_rpc(&cluster_bind, Some(raft_clone), reg).await;
                 });
+                // Stash the store so the reconciliation loop can read applied
+                // metadata (queue declarations replicated from other nodes).
+                broker_meta_store = Some(store);
                 Some(raft)
             }
             Err(e) => {
@@ -77,7 +82,7 @@ async fn main() {
     let (sup_ref, handle) = Actor::spawn(
         None,
         NodeSup,
-        NodeSupArgs { bind, data_dir, raft, quorum_registry },
+        NodeSupArgs { bind, data_dir, raft, quorum_registry, meta_store: broker_meta_store },
     )
     .await
     .expect("failed to start NodeSup");

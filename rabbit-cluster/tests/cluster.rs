@@ -48,6 +48,7 @@ async fn single_node_cluster_write_and_read() {
         exclusive: false,
         auto_delete: false,
         primary_node: 1,
+        queue_type: "classic".into(),
     })
     .await
     .unwrap();
@@ -77,6 +78,7 @@ async fn single_node_queue_primary_tracking() {
         exclusive: false,
         auto_delete: false,
         primary_node: 1,
+        queue_type: "classic".into(),
     })
     .await
     .unwrap();
@@ -86,7 +88,8 @@ async fn single_node_queue_primary_tracking() {
         durable: false,
         exclusive: false,
         auto_delete: false,
-        primary_node: 2, // would be on node 2 in a real cluster
+        primary_node: 2,
+        queue_type: "classic".into(), // would be on node 2 in a real cluster
     })
     .await
     .unwrap();
@@ -116,6 +119,7 @@ async fn single_node_delete_cascades() {
         exclusive: false,
         auto_delete: false,
         primary_node: 1,
+        queue_type: "classic".into(),
     })
     .await
     .unwrap();

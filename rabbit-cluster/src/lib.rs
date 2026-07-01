@@ -34,7 +34,7 @@ pub type Raft = openraft::Raft<ClusterConfig>;
 pub enum MetaRequest {
     DeclareExchange { name: String, exchange_type: String, durable: bool },
     DeleteExchange { name: String },
-    DeclareQueue { name: String, durable: bool, exclusive: bool, auto_delete: bool, primary_node: NodeId },
+    DeclareQueue { name: String, durable: bool, exclusive: bool, auto_delete: bool, primary_node: NodeId, queue_type: String },
     DeleteQueue { name: String },
     Bind { queue: String, exchange: String, routing_key: String },
     Unbind { queue: String, exchange: String, routing_key: String },
@@ -49,6 +49,9 @@ pub struct MetaResponse { pub ok: bool }
 pub struct MetaStateMachine {
     pub meta: Metadata,
     pub queue_primaries: BTreeMap<String, NodeId>,
+    /// Queue name → queue type ("classic" | "quorum"), replicated so every
+    /// node can spawn the right actor on reconciliation.
+    pub queue_types: BTreeMap<String, String>,
     last_applied: Option<LogId<NodeId>>,
     last_membership: StoredMembership<NodeId, Node>,
 }
@@ -74,15 +77,17 @@ impl MetaStateMachine {
                 self.meta.exchanges.remove(name);
                 self.meta.bindings.remove(name);
             }
-            MetaRequest::DeclareQueue { name, durable, exclusive, auto_delete, primary_node } => {
+            MetaRequest::DeclareQueue { name, durable, exclusive, auto_delete, primary_node, queue_type } => {
                 self.meta.declare_queue(QueueMeta {
                     name: name.clone(), durable: *durable, exclusive: *exclusive, auto_delete: *auto_delete,
                 });
                 self.queue_primaries.insert(name.clone(), *primary_node);
+                self.queue_types.insert(name.clone(), queue_type.clone());
             }
             MetaRequest::DeleteQueue { name } => {
                 self.meta.queues.remove(name);
                 self.queue_primaries.remove(name);
+                self.queue_types.remove(name);
                 for binds in self.meta.bindings.values_mut() { binds.retain(|b| b.queue != *name); }
             }
             MetaRequest::Bind { queue, exchange, routing_key } => {
@@ -135,6 +140,8 @@ impl MemStore {
     pub fn new() -> Self { Self { inner: Arc::new(tokio::sync::RwLock::new(MemStoreInner::default())) } }
     pub async fn get_meta(&self) -> Metadata { self.inner.read().await.sm.meta.clone() }
     pub async fn get_queue_primaries(&self) -> BTreeMap<String, NodeId> { self.inner.read().await.sm.queue_primaries.clone() }
+    /// Queue name → replicated queue type ("classic" | "quorum").
+    pub async fn get_queue_types(&self) -> BTreeMap<String, String> { self.inner.read().await.sm.queue_types.clone() }
 }
 impl Default for MemStore { fn default() -> Self { Self::new() } }
 
@@ -419,7 +426,7 @@ mod tests {
     fn apply_bind_and_route() {
         let mut sm = MetaStateMachine::default();
         sm.apply_meta(&MetaRequest::DeclareExchange { name: "x".into(), exchange_type: "direct".into(), durable: false });
-        sm.apply_meta(&MetaRequest::DeclareQueue { name: "q".into(), durable: false, exclusive: false, auto_delete: false, primary_node: 1 });
+        sm.apply_meta(&MetaRequest::DeclareQueue { name: "q".into(), durable: false, exclusive: false, auto_delete: false, primary_node: 1, queue_type: "classic".into() });
         sm.apply_meta(&MetaRequest::Bind { queue: "q".into(), exchange: "x".into(), routing_key: "rk".into() });
         assert_eq!(sm.meta.route("x", "rk"), vec!["q".to_string()]);
     }

@@ -34,6 +34,9 @@ pub struct NodeSupArgs {
     /// Process-wide per-quorum-queue raft registry. Shared with the unified
     /// node-RPC server (`main.rs`) so inbound quorum RPCs dispatch correctly.
     pub quorum_registry: crate::node_rpc::QuorumRaftRegistry,
+    /// Metadata Raft store (cluster mode). Reconciliation reads applied queue
+    /// metadata from it. None in standalone mode.
+    pub meta_store: Option<rabbit_cluster::MemStore>,
 }
 
 /// Top-level supervisor actor.
@@ -65,6 +68,34 @@ impl Actor for NodeSup {
         // spawned in `main`) so per-quorum-queue actors register where inbound
         // RPCs are dispatched.
         broker.write().unwrap().quorum_registry = args.quorum_registry;
+        broker.write().unwrap().meta_store = args.meta_store.clone();
+
+        // Cluster mode: spawn a reconciliation loop that materializes quorum
+        // queues declared on other nodes (their DeclareQueue replicates via the
+        // metadata raft; this loop spawns the local actor for each). 对位:
+        // rabbit_amqqueue `spawn_quorum_queue` on metadata change.
+        if args.meta_store.is_some() {
+            let broker_clone = broker.clone();
+            tokio::spawn(async move {
+                let mut ticker = tokio::time::interval(Duration::from_millis(250));
+                ticker.tick().await; // skip immediate first tick
+                loop {
+                    ticker.tick().await;
+                    let node_id = std::env::var("RABBITMQ_RS_NODE_ID")
+                        .ok()
+                        .and_then(|s| s.parse::<u64>().ok())
+                        .unwrap_or(1);
+                    let addr = std::env::var("RABBITMQ_RS_RAFT_ADDR")
+                        .unwrap_or_else(|_| "127.0.0.1:0".into());
+                    if crate::broker::Broker::reconcile_quorum_queues(&broker_clone, node_id, &addr)
+                        .await
+                        .is_err()
+                    {
+                        tracing::debug!("quorum reconciliation pass errored");
+                    }
+                }
+            });
+        }
 
         // Load unified config.
         let config = crate::config::Config::load();

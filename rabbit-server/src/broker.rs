@@ -32,6 +32,10 @@ pub struct Broker {
     /// Process-wide registry of per-quorum-queue Raft handles, keyed by queue
     /// name. Inbound quorum RPCs dispatch through it (`node_rpc::serve_node_rpc`).
     pub quorum_registry: crate::node_rpc::QuorumRaftRegistry,
+    /// Metadata Raft store (cluster mode). The reconciliation loop reads
+    /// applied queue metadata from it to spawn actors for queues declared on
+    /// other nodes. None in standalone mode.
+    pub meta_store: Option<rabbit_cluster::MemStore>,
 }
 
 impl Default for Broker {
@@ -43,6 +47,7 @@ impl Default for Broker {
             data_dir: None,
             raft: None,
             quorum_registry: crate::node_rpc::new_quorum_registry(),
+            meta_store: None,
         }
     }
 }
@@ -68,6 +73,7 @@ impl Broker {
             data_dir: Some(data_dir),
             raft: None,
             quorum_registry: crate::node_rpc::new_quorum_registry(),
+            meta_store: None,
         })))
     }
 
@@ -168,6 +174,70 @@ impl Broker {
         let name = meta.name.clone();
         self.meta.declare_queue(meta);
         self.queue_actors.insert(name, actor);
+    }
+
+    /// Spawn a `QuorumQueue` actor for `name` (cluster reconciliation path for
+    /// queues declared on another node). Mirrors the channel's quorum spawn,
+    /// minus the policy (it arrives via the replicated SM) and UpdateConfig
+    /// (this node is a follower/late joiner — the config already lives in the
+    /// raft log). Returns Err if the actor fails to spawn. The caller must not
+    /// hold a broker write lock across the spawn.
+    pub async fn spawn_quorum_actor(
+        shared: SharedBroker,
+        name: &str,
+        node_id: u64,
+        addr: String,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let registry = shared.read().unwrap().quorum_registry.clone();
+        let actor = ractor::Actor::spawn(
+            None,
+            crate::quorum::QuorumQueue,
+            crate::quorum::QuorumQueueArgs {
+                name: name.to_string(),
+                broker: shared.clone(),
+                policy: Default::default(), // arrives via the replicated SM
+                node_id,
+                addr,
+                registry,
+            },
+        )
+        .await?
+        .0;
+        shared.write().unwrap().apply_queue(
+            QueueMeta { name: name.to_string(), durable: true, exclusive: false, auto_delete: false },
+            actor,
+        );
+        Ok(())
+    }
+
+    /// Reconcile `queue_actors` with the replicated metadata: for every queue
+    /// in the applied metadata that has no local actor AND is type "quorum",
+    /// spawn a quorum actor. Called periodically by the reconciliation task.
+    /// Classic queues are not reconciled here (they live on their primary node
+    /// only; multi-node classic is out of scope).
+    pub async fn reconcile_quorum_queues(
+        shared: &SharedBroker,
+        node_id: u64,
+        addr: &str,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let Some(store) = shared.read().unwrap().meta_store.clone() else {
+            return Ok(());
+        };
+        let types = store.get_queue_types().await;
+        let to_spawn: Vec<String> = {
+            let b = shared.read().unwrap();
+            types
+                .into_iter()
+                .filter(|(name, qt)| qt == "quorum" && !b.queue_actors.contains_key(name))
+                .map(|(name, _)| name)
+                .collect()
+        };
+        for name in to_spawn {
+            if let Err(e) = Self::spawn_quorum_actor(shared.clone(), &name, node_id, addr.to_string()).await {
+                tracing::warn!(error = %e, queue = %name, "quorum reconciliation spawn failed");
+            }
+        }
+        Ok(())
     }
 
     /// In-memory-only queue removal (recovery replay of DeleteQueue). Stops the
