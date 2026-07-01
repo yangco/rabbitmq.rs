@@ -30,14 +30,25 @@ async fn main() {
           "starting rabbitmq.rs");
 
     // P11: cluster mode — if RABBITMQ_RS_NODE_ID is set, start Raft.
+    //
+    // Seed boot: `RABBITMQ_RS_NODE_ID` only → initialize a single-member group.
+    // Joiner boot: `RABBITMQ_RS_JOIN_TARGET=<mgmt-addr>` also set → start
+    // WITHOUT initializing; an operator (or the join target) then adds this
+    // node via `rabbit-ctl join-cluster` / `POST /api/cluster/join`.
     let raft = if let Ok(id_str) = std::env::var("RABBITMQ_RS_NODE_ID") {
         let node_id: u64 = id_str.parse().unwrap_or(0);
         let cluster_bind = std::env::var("RABBITMQ_RS_CLUSTER_BIND")
             .unwrap_or_else(|_| "0.0.0.0:5673".to_string());
-        info!(node_id, %cluster_bind, "cluster mode: starting Raft");
-        match rabbit_cluster::create_single_node(node_id, cluster_bind.clone()).await {
+        let joining = std::env::var("RABBITMQ_RS_JOIN_TARGET").is_ok();
+        info!(node_id, %cluster_bind, joining, "cluster mode: starting Raft");
+        let build = if joining {
+            rabbit_cluster::create_joining_node(node_id, cluster_bind.clone()).await
+        } else {
+            rabbit_cluster::create_single_node(node_id, cluster_bind.clone()).await
+        };
+        match build {
             Ok((raft, _store)) => {
-                // Spawn cluster RPC server.
+                // Spawn cluster RPC server so peers can reach this node.
                 let raft_clone = raft.clone();
                 tokio::spawn(async move {
                     rabbit_cluster::network::serve_cluster_rpc(&cluster_bind, raft_clone).await;

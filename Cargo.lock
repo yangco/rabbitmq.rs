@@ -1177,6 +1177,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "rabbit-ctl"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "rabbit-queue-classic"
 version = "0.1.0"
 dependencies = [

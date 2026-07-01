@@ -5,9 +5,9 @@
 
 use axum::extract::State;
 use axum::response::IntoResponse;
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::Router;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tracing::info;
 
 use crate::broker::SharedBroker;
@@ -24,6 +24,7 @@ pub async fn serve_management(bind: &str, broker: SharedBroker) {
         .route("/api/bindings", get(list_bindings))
         .route("/api/definitions", get(definitions))
         .route("/api/cluster/status", get(cluster_status_handler))
+        .route("/api/cluster/join", post(cluster_join_handler))
         .route("/metrics", get(metrics))
         .with_state(broker);
 
@@ -237,6 +238,70 @@ async fn cluster_status_handler(State(broker): State<SharedBroker>) -> impl Into
         },
     };
     axum::Json(dto)
+}
+
+/// Body for `POST /api/cluster/join`: a node asking to be added.
+/// 对位: deps/rabbit/src/rabbit_cluster_membership.erl join/1.
+#[derive(Deserialize)]
+struct ClusterJoinReq {
+    node_id: u64,
+    /// The joining node's cluster `host:port` (its `RABBITMQ_RS_CLUSTER_BIND`).
+    addr: String,
+}
+
+/// `POST /api/cluster/join` — leader-side: add `node_id` as a learner, then
+/// promote it to a voter. Idempotent-ish: re-adding an existing voter is a
+/// no-op membership change. Both steps are blocking, so the call returns only
+/// once the new node has joined the metadata Raft group.
+async fn cluster_join_handler(
+    State(broker): State<SharedBroker>,
+    axum::Json(req): axum::Json<ClusterJoinReq>,
+) -> axum::response::Response {
+    let raft = broker.read().unwrap().raft.clone();
+    let Some(raft) = raft else {
+        return (
+            axum::http::StatusCode::CONFLICT,
+            "cluster mode is disabled on this node (start with RABBITMQ_RS_NODE_ID)",
+        )
+            .into_response();
+    };
+
+    // Add the joining node as a learner (blocking: waits until it is added).
+    if let Err(e) = raft
+        .add_learner(req.node_id, rabbit_cluster::Node { addr: req.addr.clone() }, true)
+        .await
+    {
+        return (
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            format!("add_learner failed: {e:?}"),
+        )
+            .into_response();
+    }
+
+    // Promote to voter: new voter set = existing voters ∪ {new node}.
+    let mut voters: Vec<u64> = raft
+        .metrics()
+        .borrow()
+        .membership_config
+        .membership()
+        .voter_ids()
+        .collect();
+    if !voters.contains(&req.node_id) {
+        voters.push(req.node_id);
+    }
+    if let Err(e) = raft.change_membership(voters, true).await {
+        return (
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            format!("change_membership failed: {e:?}"),
+        )
+            .into_response();
+    }
+
+    (
+        axum::http::StatusCode::OK,
+        format!("node {} ({}) added to the cluster", req.node_id, req.addr),
+    )
+        .into_response()
 }
 
 async fn metrics(State(broker): State<SharedBroker>) -> impl IntoResponse {

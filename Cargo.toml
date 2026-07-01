@@ -11,6 +11,7 @@ members = [
     "rabbit-cluster",
     "rabbit-quorum-queue",
     "rabbit-server",
+    "rabbit-ctl",
 ]
 
 [workspace.package]
