@@ -6,6 +6,11 @@ use crate::types::*;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
+/// Reserved consumer id for basic.get checkouts (no real consumer uses it;
+/// host consumer ids are assigned from 1). Lets `Ack`/`Nack` settle a basic.get
+/// message via the normal `Settle`/`Return`/`Discard` path.
+pub const CONSUMER_ID_GET: ConsumerId = u64::MAX;
+
 /// Derives Serialize/Deserialize so Raft snapshots can capture and restore
 /// the live SM state (storage.rs). `Default` is intentionally absent — use
 /// `QuorumStateMachine::new(QueueConfig::default())` for the empty store.
@@ -189,6 +194,27 @@ impl QuorumStateMachine {
                 self.requeue_checked_out_for_failover();
                 ApplyOutcome::Ok
             }
+            QuorumCommand::CheckoutOne { no_ack } => match self.buckets.pop() {
+                Some(mut msg) => {
+                    let msg_id = msg.id;
+                    let redelivered = msg.delivery_count > 0;
+                    let exchange = msg.exchange.clone();
+                    let routing_key = msg.routing_key.clone();
+                    let body = msg.body.clone();
+                    let properties = msg.properties.clone();
+                    let remaining = self.buckets.len() as u32;
+                    if !no_ack {
+                        // Track under the reserved get-consumer so a later
+                        // Settle/Return/Discard can settle it.
+                        self.checked_out
+                            .entry(CONSUMER_ID_GET)
+                            .or_default()
+                            .insert(msg_id, msg);
+                    }
+                    ApplyOutcome::GotOne { msg_id, exchange, routing_key, body, properties, redelivered, remaining }
+                }
+                None => ApplyOutcome::Ok,
+            },
         }
     }
 
@@ -314,6 +340,47 @@ mod tests {
             exchange: "".into(),
             routing_key: "".into(),
         }
+    }
+
+    #[test]
+    fn checkout_one_pops_priority_head_and_tracks_when_acking() {
+        let mut sm = QuorumStateMachine::new(cfg());
+        sm.apply(QuorumCommand::Enqueue { enqueuer: 1, seq: 1, msg: msg(1, 1) });
+        sm.apply(QuorumCommand::Enqueue { enqueuer: 1, seq: 2, msg: msg(2, 5) });
+
+        // Pull highest-priority head, manual-ack → tracked under CONSUMER_ID_GET.
+        let o = sm.apply(QuorumCommand::CheckoutOne { no_ack: false });
+        let got = match o {
+            ApplyOutcome::GotOne { msg_id, remaining, .. } => {
+                assert_eq!(msg_id, 2, "priority-5 head first");
+                assert_eq!(remaining, 1, "one message remains");
+                true
+            }
+            other => panic!("expected GotOne, got {other:?}"),
+        };
+        assert!(got);
+        assert!(
+            sm.checked_out.get(&CONSUMER_ID_GET).map(|m| m.contains_key(&2)).unwrap_or(false),
+            "manual-ack basic.get must be tracked under CONSUMER_ID_GET"
+        );
+
+        // Settle it (Ack path).
+        sm.apply(QuorumCommand::Settle { consumer: CONSUMER_ID_GET, msg_ids: vec![2] });
+        assert!(
+            sm.checked_out.get(&CONSUMER_ID_GET).map_or(true, |m| m.is_empty()),
+            "Settle clears the basic.get checkout"
+        );
+
+        // no_ack pull removes immediately (not tracked).
+        let o2 = sm.apply(QuorumCommand::CheckoutOne { no_ack: true });
+        assert!(matches!(o2, ApplyOutcome::GotOne { msg_id: 1, remaining: 0, .. }));
+        assert!(sm.buckets.is_empty(), "queue empty after pulling the last msg");
+
+        // Empty queue → Ok (BasicGetEmpty at the actor).
+        assert!(matches!(
+            sm.apply(QuorumCommand::CheckoutOne { no_ack: true }),
+            ApplyOutcome::Ok
+        ));
     }
 
     #[test]

@@ -7,7 +7,7 @@
 //! accounting; this actor owns the consumer registry, prefetch gating, and
 //! frame emission.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use amqp_codec::generated::{AmqpMethod, BasicProperties};
 use amqp_codec::ContentMessage;
@@ -15,7 +15,7 @@ use ractor::{Actor, ActorProcessingErr, ActorRef};
 use tracing::{debug, warn};
 
 use crate::channel::ChannelMessage;
-use crate::queue::{Consumer, MsgId, QueueMessage, QueueStats};
+use crate::queue::{Consumer, GetResponse, GotMessage, MsgId, QueueMessage, QueueStats};
 use crate::queue_policy::QueuePolicy;
 use crate::quorum::config_from_policy;
 
@@ -54,6 +54,9 @@ pub struct QuorumQueueState {
     pub unacked: HashMap<MsgId, String>,
     /// consumer_tag → outstanding unacked deliveries (prefetch gating).
     pub consumer_unacked: HashMap<String, u32>,
+    /// msg_ids pulled via basic.get with no_ack=false, awaiting Ack/Nack.
+    /// Settled in the SM under the reserved `CONSUMER_ID_GET`.
+    pub get_unacked: HashSet<MsgId>,
     pub next_consumer_id: u64,
     /// Per-actor enqueue sequence; the SM dedups by (enqueuer, seq), so this
     /// must be monotonic across the actor's lifetime.
@@ -408,6 +411,7 @@ impl Actor for QuorumQueue {
             next_consumer: 0,
             unacked: HashMap::new(),
             consumer_unacked: HashMap::new(),
+            get_unacked: HashSet::new(),
             next_consumer_id: 1,
             next_enq_seq: 1,
             node_id: args.node_id,
@@ -532,15 +536,44 @@ impl Actor for QuorumQueue {
                     myself2.stop(None);
                 }
             }
-            QueueMessage::Get { reply, no_ack: _ } => {
-                // Stub: quorum basic.get is best-effort. The integration test
-                // exercises push delivery, not pull. Reply with BasicGetEmpty
-                // so the client doesn't hang.
-                let _ = reply.send_message(ChannelMessage::QueueOpResult {
-                    method: AmqpMethod::BasicGetEmpty(
-                        amqp_codec::generated::BasicGetEmptyArgs { cluster_id: String::new() },
-                    ),
-                });
+            QueueMessage::Get { reply, no_ack } => {
+                // basic.get: pull the priority head via a replicated CheckoutOne.
+                let result = match state
+                    .raft
+                    .submit(rabbit_quorum_queue::QuorumCommand::CheckoutOne { no_ack })
+                    .await
+                {
+                    Ok(rabbit_quorum_queue::ApplyOutcome::GotOne {
+                        msg_id,
+                        exchange,
+                        routing_key,
+                        body,
+                        properties,
+                        redelivered: _,
+                        remaining,
+                    }) => {
+                        if !no_ack {
+                            state.get_unacked.insert(msg_id);
+                        }
+                        let props = {
+                            let mut cursor = &properties[..];
+                            BasicProperties::decode(&mut cursor).unwrap_or_default()
+                        };
+                        Some(GotMessage {
+                            msg_id,
+                            no_ack,
+                            exchange,
+                            routing_key,
+                            message: ContentMessage { properties: props, body },
+                            message_count: remaining,
+                        })
+                    }
+                    _ => None, // empty queue → BasicGetEmpty
+                };
+                let _ = reply.send_message(ChannelMessage::GetResponse(GetResponse {
+                    result,
+                    queue: state.myself.clone(),
+                }));
             }
             QueueMessage::Ack(msg_id) => {
                 // Resolve the owning consumer's raft id, release local prefetch
@@ -561,6 +594,18 @@ impl Actor for QuorumQueue {
                         {
                             warn!(error = %e, "quorum Settle submit failed");
                         }
+                    }
+                } else if state.get_unacked.remove(&msg_id) {
+                    // basic.get (no_ack=false) path: settle under the reserved id.
+                    if let Err(e) = state
+                        .raft
+                        .submit(rabbit_quorum_queue::QuorumCommand::Settle {
+                            consumer: rabbit_quorum_queue::state::CONSUMER_ID_GET,
+                            msg_ids: vec![msg_id],
+                        })
+                        .await
+                    {
+                        warn!(error = %e, "quorum basic.get Settle submit failed");
                     }
                 }
                 Self::pump_deliveries(state).await;
@@ -593,6 +638,22 @@ impl Actor for QuorumQueue {
                             Err(e) => warn!(error = %e, "quorum nack submit failed"),
                             _ => {}
                         }
+                    }
+                } else if state.get_unacked.remove(&msg_id) {
+                    // basic.get (no_ack=false) path.
+                    let cmd = if requeue {
+                        rabbit_quorum_queue::QuorumCommand::Return {
+                            consumer: rabbit_quorum_queue::state::CONSUMER_ID_GET,
+                            msg_ids: vec![msg_id],
+                        }
+                    } else {
+                        rabbit_quorum_queue::QuorumCommand::Discard {
+                            consumer: rabbit_quorum_queue::state::CONSUMER_ID_GET,
+                            msg_ids: vec![msg_id],
+                        }
+                    };
+                    if let Err(e) = state.raft.submit(cmd).await {
+                        warn!(error = %e, "quorum basic.get nack submit failed");
                     }
                 }
                 Self::pump_deliveries(state).await;

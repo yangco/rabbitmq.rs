@@ -263,6 +263,20 @@ impl Channel {
                 };
                 let policy = crate::queue_policy::QueuePolicy::parse(&arguments);
                 let queue_type = policy.queue_type;
+                // Quorum queues do not support `exclusive` (对位 rabbit_quorum_queue
+                // rejects exclusive declares). Reject with PRECONDITION_FAILED.
+                if exclusive && queue_type == crate::queue_policy::QueueType::Quorum {
+                    write_method(
+                        state,
+                        AmqpMethod::ChannelClose(amqp_codec::generated::ChannelCloseArgs {
+                            reply_code: 406,
+                            reply_text: "PRECONDITION_FAILED - exclusive queues are not supported for quorum queues".into(),
+                            class_id: 50,
+                            method_id: 10,
+                        }),
+                    );
+                    return;
+                }
                 let (queue_ref, _handle) = if policy.queue_type
                     == crate::queue_policy::QueueType::Quorum
                 {

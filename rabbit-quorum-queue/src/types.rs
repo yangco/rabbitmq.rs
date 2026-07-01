@@ -82,6 +82,10 @@ pub enum QuorumCommand {
     /// leader-gain so the new leader can re-deliver the old leader's outstanding
     /// messages. Replicated so followers stay consistent.
     Failover,
+    /// basic.get: pull one message (priority head) outside the consumer credit
+    /// flow. When `no_ack` is false the SM tracks the message under the reserved
+    /// `CONSUMER_ID_GET` so a later `Settle`/`Return`/`Discard` can settle it.
+    CheckoutOne { no_ack: bool },
 }
 
 /// A dead-lettered message ready for DLX routing by the host actor. The
@@ -124,4 +128,15 @@ pub enum ApplyOutcome {
     /// the host must route to the DLX (empty when nothing expired/was discarded
     /// since the last tick — makes the drain idempotent).
     DeadLetters(Vec<DeadLetterEntry>),
+    /// Outcome of `QuorumCommand::CheckoutOne` (basic.get): the pulled message
+    /// + how many remain in the queue. `Ok` means the queue was empty.
+    GotOne {
+        msg_id: MsgId,
+        exchange: String,
+        routing_key: String,
+        body: bytes::Bytes,
+        properties: bytes::Bytes,
+        redelivered: bool,
+        remaining: u32,
+    },
 }
