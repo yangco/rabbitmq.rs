@@ -13,7 +13,7 @@ use ractor::Actor;
 use rabbit_server::broker::Broker;
 use rabbit_server::node_rpc::new_quorum_registry;
 use rabbit_server::queue::QueueMessage;
-use rabbit_server::queue_policy::{QueuePolicy, QueueType};
+use rabbit_server::queue_policy::QueuePolicy;
 use rabbit_server::quorum::{QuorumQueue, QuorumQueueArgs};
 use std::time::Duration;
 
@@ -28,7 +28,6 @@ fn mk_msg(priority: Option<u8>) -> ContentMessage {
 async fn quorum_stats_query_returns_priority_lengths() {
     let broker = Broker::shared();
     let policy = QueuePolicy {
-        queue_type: QueueType::Quorum,
         max_priority: Some(9),
         ..Default::default()
     };

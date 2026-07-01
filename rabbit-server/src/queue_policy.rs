@@ -27,17 +27,6 @@ pub enum QueueMode {
     Lazy,
 }
 
-/// Queue type (`x-queue-type`). Mirrors RabbitMQ's classic vs quorum split;
-/// a later task branches on `Quorum` to spawn a quorum queue.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum QueueType {
-    /// Classic in-memory/durable queue — the default.
-    #[default]
-    Classic,
-    /// Quorum queue (raft-replicated). P7: type accepted, behavior deferred.
-    Quorum,
-}
-
 /// Policy extracted from a queue.declare `arguments` table.
 #[derive(Debug, Clone, Default)]
 pub struct QueuePolicy {
@@ -58,10 +47,8 @@ pub struct QueuePolicy {
     pub queue_mode: QueueMode,
     /// `x-overflow`: `drop-head` (default) or `reject-publish`.
     pub overflow: Overflow,
-    /// `x-queue-type`: `classic` (default) or `quorum`.
-    pub queue_type: QueueType,
     /// `x-delivery-limit`: max delivery attempts before a message is dropped
-    /// or dead-lettered (quorum queues). None = unlimited.
+    /// or dead-lettered. None = unlimited.
     pub delivery_limit: Option<u32>,
 }
 
@@ -114,9 +101,11 @@ impl QueuePolicy {
                 p.overflow = Overflow::RejectPublish;
             }
         }
+        // x-queue-type is accepted but ignored — quorum is the only queue type.
+        // Log a warning if a client explicitly asks for the removed classic type.
         if let Some(FieldValue::LongString(b)) = args.get("x-queue-type") {
-            if b == b"quorum" {
-                p.queue_type = QueueType::Quorum;
+            if b == b"classic" {
+                tracing::warn!("x-queue-type=classic ignored (classic queues removed); declaring a quorum queue");
             }
         }
         if let Some(v) = args.get("x-delivery-limit") {
@@ -204,18 +193,17 @@ mod tests {
     }
 
     #[test]
-    fn parses_queue_type_and_delivery_limit() {
+    fn parses_delivery_limit() {
         let t = table(&[
             ("x-queue-type", FieldValue::LongString(b"quorum".to_vec())),
             ("x-delivery-limit", FieldValue::UnsignedInt(5)),
         ]);
         let p = QueuePolicy::parse(&t);
-        assert_eq!(p.queue_type, QueueType::Quorum);
+        // x-queue-type is accepted but no longer stored (quorum is the only type).
         assert_eq!(p.delivery_limit, Some(5));
 
         // Defaults when args absent.
         let empty = QueuePolicy::parse(&FieldTable::new());
-        assert_eq!(empty.queue_type, QueueType::Classic);
         assert_eq!(empty.delivery_limit, None);
     }
 }
