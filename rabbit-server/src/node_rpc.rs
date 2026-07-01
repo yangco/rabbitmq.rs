@@ -48,6 +48,10 @@ pub fn new_quorum_registry() -> QuorumRaftRegistry {
 enum NodeRpc {
     ClusterMeta(MetaRpc),
     Quorum { queue: String, rpc: QuorumRpc },
+    /// Application-level command forward: a non-leader node asks the target
+    /// (the queue's current leader) to submit this command to its local raft.
+    /// Distinct from `Quorum` (which carries openraft replication RPCs).
+    QuorumCmd { queue: String, cmd: rabbit_quorum_queue::QuorumCommand },
 }
 
 #[derive(Serialize, Deserialize, Debug)]
@@ -68,6 +72,9 @@ enum QuorumRpc {
 enum NodeReply {
     ClusterMeta(MetaReply),
     Quorum(QuorumReply),
+    /// Result of a forwarded command: the leader's `ApplyOutcome`, or an error
+    /// string (unknown queue / client_write failed / not actually leader).
+    QuorumCmd(Result<rabbit_quorum_queue::ApplyOutcome, String>),
 }
 
 #[derive(Serialize, Deserialize, Debug)]
@@ -126,6 +133,83 @@ async fn rpc_roundtrip(addr: &str, msg: &NodeRpc) -> Result<NodeReply, String> {
     write_frame(&mut stream, &payload).await?;
     let reply_buf = read_frame(&mut stream).await?;
     bincode::deserialize(&reply_buf).map_err(|e| format!("deserialize reply: {e}"))
+}
+
+/// Forward a quorum command to the leader node at `addr` (the leader's
+/// `serve_node_rpc` submits it to its local raft and returns the outcome).
+pub async fn submit_via_node(
+    addr: &str,
+    queue: &str,
+    cmd: rabbit_quorum_queue::QuorumCommand,
+) -> Result<rabbit_quorum_queue::ApplyOutcome, String> {
+    let reply = rpc_roundtrip(addr, &NodeRpc::QuorumCmd { queue: queue.to_string(), cmd }).await?;
+    match reply {
+        NodeReply::QuorumCmd(res) => res,
+        other => Err(format!("unexpected reply to QuorumCmd: {other:?}")),
+    }
+}
+
+/// Submit a command to the queue's raft group, transparently forwarding to the
+/// current leader if the local node is not it. The host actor calls this in
+/// place of `QuorumRaft::submit` so a client connected to any node can write.
+///
+/// Leadership is read from `raft.metrics()`; on a leader we submit locally,
+/// otherwise we resolve the leader's addr from the group's own membership and
+/// forward via [`submit_via_node`]. (Mild TOCTOU on the leadership read; a
+/// write racing a leader change surfaces as an error the caller can retry.)
+pub async fn submit_with_forward(
+    raft: &rabbit_quorum_queue::QuorumRaft,
+    queue: &str,
+    cmd: rabbit_quorum_queue::QuorumCommand,
+) -> Result<rabbit_quorum_queue::ApplyOutcome, String> {
+    use openraft::ServerState;
+    let m = raft.raft().metrics().borrow().clone();
+    if m.state == ServerState::Leader {
+        return match raft.raft().client_write(cmd).await {
+            Ok(resp) => Ok(resp.data),
+            Err(e) => Err(format!("leader client_write failed: {e:?}")),
+        };
+    }
+    // Not the leader: forward to the current leader.
+    let leader_id = m.current_leader.ok_or_else(|| "no current leader".to_string())?;
+    let leader_addr = m
+        .membership_config
+        .membership()
+        .nodes()
+        .find(|(id, _)| **id == leader_id)
+        .map(|(_, n)| n.addr.clone())
+        .ok_or_else(|| format!("leader {leader_id} addr unknown in membership"))?;
+    submit_via_node(&leader_addr, queue, cmd).await
+}
+
+/// A `QuorumRaft` whose `submit` transparently forwards to the current leader
+/// when the local node is not it. The host actor stores this in place of a raw
+/// `QuorumRaft` so every `state.raft.submit(cmd)` call is leader-agnostic — a
+/// client connected to any cluster node can write.
+pub struct ForwardingRaft {
+    raft: rabbit_quorum_queue::QuorumRaft,
+    queue: String,
+}
+
+impl ForwardingRaft {
+    pub fn new(raft: rabbit_quorum_queue::QuorumRaft, queue: String) -> Self {
+        Self { raft, queue }
+    }
+
+    /// Borrow the inner `QuorumRaft` (for metrics / handle extraction).
+    pub fn inner(&self) -> &rabbit_quorum_queue::QuorumRaft {
+        &self.raft
+    }
+
+    /// Submit through the raft group, forwarding to the leader if this node is
+    /// not it. Signature matches `QuorumRaft::submit` so call sites are
+    /// unchanged when the field type swaps to `ForwardingRaft`.
+    pub async fn submit(
+        &self,
+        cmd: rabbit_quorum_queue::QuorumCommand,
+    ) -> Result<rabbit_quorum_queue::ApplyOutcome, Box<dyn std::error::Error + Send + Sync>> {
+        submit_with_forward(&self.raft, &self.queue, cmd).await.map_err(Into::into)
+    }
 }
 
 fn net_err<E: std::fmt::Display>(e: E) -> RPCError<u64, BasicNode, RaftError<u64>> {
@@ -326,6 +410,20 @@ async fn handle_rpc(
             match raft {
                 Some(raft) => dispatch_quorum(&raft, rpc).await,
                 None => NodeReply::Quorum(QuorumReply::Error(format!("unknown queue: {queue}"))),
+            }
+        }
+        NodeRpc::QuorumCmd { queue, cmd } => {
+            // Forwarded write: submit to this node's local raft for the queue.
+            // Only correct if this node is the leader; the caller resolves the
+            // leader before forwarding. A stale forward returns the
+            // client_write error (e.g. ForwardToLeader) so the caller can retry.
+            let raft = registry.read().await.get(&queue).cloned();
+            match raft {
+                Some(raft) => match raft.client_write(cmd).await {
+                    Ok(resp) => NodeReply::QuorumCmd(Ok(resp.data)),
+                    Err(e) => NodeReply::QuorumCmd(Err(format!("client_write failed: {e:?}"))),
+                },
+                None => NodeReply::QuorumCmd(Err(format!("unknown queue: {queue}"))),
             }
         }
     };

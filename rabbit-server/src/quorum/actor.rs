@@ -41,7 +41,7 @@ pub struct QuorumQueueArgs {
 /// interoperate with the channel's ack/nack routing (`unacked` keyed by msg_id
 /// → owning consumer tag, per-consumer outstanding counts for prefetch).
 pub struct QuorumQueueState {
-    pub raft: rabbit_quorum_queue::QuorumRaft,
+    pub raft: crate::node_rpc::ForwardingRaft,
     pub myself: ActorRef<QueueMessage>,
     pub broker: crate::broker::SharedBroker,
     /// consumer_tag → raft ConsumerId.
@@ -348,9 +348,13 @@ impl Actor for QuorumQueue {
         myself: ActorRef<Self::Msg>,
         args: QuorumQueueArgs,
     ) -> Result<Self::State, ActorProcessingErr> {
-        let raft = Self::bootstrap_raft(&myself, &args).await?;
+        let qr = Self::bootstrap_raft(&myself, &args).await?;
+        // Wrap so every `state.raft.submit(...)` forwards to the leader when
+        // this node is not it (a client may connect to any cluster node).
+        let raft = crate::node_rpc::ForwardingRaft::new(qr, args.name.clone());
         // Seed the SM with the parsed config (priority / TTL / delivery_limit
-        // / DLX). UpdateConfig also resizes the priority buckets.
+        // / DLX). UpdateConfig also resizes the priority buckets. On a joiner
+        // node this forwards to the leader (where the config already lives).
         let config = config_from_policy(&args.policy);
         if let Err(e) = raft
             .submit(rabbit_quorum_queue::QuorumCommand::UpdateConfig { config })
