@@ -1,9 +1,9 @@
 //! Quorum queue Raft node wrapper.
 //!
-//! Wraps `openraft::Raft<QuorumTypeConfig>`: single-node bootstrap + command
-//! submission. Mirrors `rabbit_cluster::create_single_node` for the config /
-//! `Raft::new` / `initialize` shape, swapping in `QuorumStore` and a stub
-//! `QuorumNetwork` (no peers → RPC methods never fire).
+//! Wraps `openraft::Raft<QuorumTypeConfig>`: bootstrap (single-node or
+//! multi-member) + command submission. The network factory is supplied by the
+//! caller — a stub (`QuorumNetwork`) for single-node tests, or a real TCP
+//! transport (`rabbit_server::node_rpc::QuorumFactory`) for multi-node.
 //!
 //! 对位: deps/rabbit/src/rabbit_quorum_queue.erl start/2.
 
@@ -21,12 +21,7 @@ use openraft::{
 use crate::storage::{Node, NodeId, QuorumStore, QuorumTypeConfig};
 use crate::types::{ApplyOutcome, QuorumCommand};
 
-// ---- Network (stub; real TCP transport arrives in Phase 1) ----
-//
-// Single-node raft groups issue no peer RPCs, so every method returns
-// `Unreachable`. The shape mirrors `rabbit_cluster::ClusterNetwork` /
-// `ClusterNetClient` exactly (same trait impls, same error construction) so
-// the eventual real transport can swap in identically.
+// ---- Stub network (single-node tests only; no peers → RPCs never fire) ----
 
 #[derive(Clone, Default)]
 pub struct QuorumNetwork;
@@ -77,25 +72,22 @@ fn any_error() -> openraft::anyerror::AnyError {
 
 // ---- QuorumRaft wrapper ----
 
-/// Single-node (for now) raft group wrapper around `openraft::Raft<QuorumTypeConfig>`.
-///
-/// `bootstrap_single` builds a single-member cluster and lets the node elect
-/// itself leader; `submit` drives a `QuorumCommand` through the raft log and
-/// returns the `ApplyOutcome` the state machine produced.
+/// Raft group wrapper around `openraft::Raft<QuorumTypeConfig>` for one quorum
+/// queue. Holds the underlying raft handle plus a `QuorumStore` handle so the
+/// host can read applied SM state (priority_lengths, etc.) without going
+/// through a raft command.
 pub struct QuorumRaft {
     raft: Raft<QuorumTypeConfig>,
+    store: QuorumStore,
 }
 
 impl QuorumRaft {
-    /// Bootstrap a single-node raft group.
-    ///
-    /// `addr` is the node's advertised address (unused on the wire in
-    /// single-node mode but recorded in membership, matching
-    /// `rabbit_cluster::create_single_node`).
-    pub async fn bootstrap_single(
+    /// Build a Raft instance with a caller-supplied network factory, without
+    /// initializing membership. Shared by seed and joining paths.
+    async fn build_with_network<N: RaftNetworkFactory<QuorumTypeConfig>>(
         node_id: NodeId,
-        addr: String,
-    ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        network: N,
+    ) -> Result<(Raft<QuorumTypeConfig>, QuorumStore), Box<dyn std::error::Error + Send + Sync>> {
         let config = Arc::new(
             Config {
                 heartbeat_interval: 500,
@@ -105,30 +97,56 @@ impl QuorumRaft {
             }
             .validate()?,
         );
-        // openraft v2 takes log-store and sm-store separately, by value (the
-        // traits are implemented on `QuorumStore`, not `Arc<QuorumStore>` —
-        // same shape as `rabbit_cluster::MemStore`). `QuorumStore` is cheaply
-        // cloneable (inner state is behind an `Arc<RwLock<..>>`), so the two
-        // clones share the same backing state, exactly as `create_single_node`
-        // does for `MemStore`.
+        // `QuorumStore` is cheaply cloneable (inner state behind an
+        // `Arc<RwLock<..>>`); the two clones share backing state, mirroring
+        // `rabbit_cluster::MemStore`.
         let store = QuorumStore::new();
-        let raft = Raft::new(
-            node_id,
-            config,
-            QuorumNetwork,
-            store.clone(),
-            store.clone(),
-        )
-        .await
-        .map_err(|e| format!("Raft::new failed: {e:?}"))?;
+        let raft = Raft::new(node_id, config, network, store.clone(), store.clone())
+            .await
+            .map_err(|e| format!("Raft::new failed: {e:?}"))?;
+        Ok((raft, store))
+    }
 
+    /// Bootstrap a single-node raft group (stub network, no peers). For
+    /// single-node unit tests.
+    pub async fn bootstrap_single(
+        node_id: NodeId,
+        addr: String,
+    ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        let (raft, store) = Self::build_with_network(node_id, QuorumNetwork).await?;
         let mut members = BTreeMap::new();
         members.insert(node_id, Node { addr });
         raft.initialize(members)
             .await
             .map_err(|e| format!("Raft::initialize failed: {e:?}"))?;
+        Ok(QuorumRaft { raft, store })
+    }
 
-        Ok(QuorumRaft { raft })
+    /// Seed a multi-member raft group: build with `network` and `initialize`
+    /// the full member set. The caller registers the returned handle in the
+    /// node's quorum registry so inbound RPCs reach it. Use on the node that
+    /// declares the queue; peers join via [`QuorumRaft::join_group`].
+    pub async fn bootstrap_group<N: RaftNetworkFactory<QuorumTypeConfig>>(
+        node_id: NodeId,
+        members: BTreeMap<NodeId, Node>,
+        network: N,
+    ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        let (raft, store) = Self::build_with_network(node_id, network).await?;
+        raft.initialize(members)
+            .await
+            .map_err(|e| format!("Raft::initialize failed: {e:?}"))?;
+        Ok(QuorumRaft { raft, store })
+    }
+
+    /// Join an existing multi-member raft group: build with `network` but do
+    /// NOT `initialize` — the seed adds this node as a learner and promotes it.
+    /// 对位: `rabbit_cluster::create_joining_node`.
+    pub async fn join_group<N: RaftNetworkFactory<QuorumTypeConfig>>(
+        node_id: NodeId,
+        network: N,
+    ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        let (raft, store) = Self::build_with_network(node_id, network).await?;
+        Ok(QuorumRaft { raft, store })
     }
 
     /// Submit a command through the raft log and return the SM's `ApplyOutcome`.
@@ -148,9 +166,15 @@ impl QuorumRaft {
     }
 
     /// Borrow the underlying openraft handle (host actor needs it for metrics,
-    /// membership changes, shutdown).
+    /// membership changes, failover watch, shutdown).
     pub fn raft(&self) -> &Raft<QuorumTypeConfig> {
         &self.raft
+    }
+
+    /// Borrow the store (host reads applied SM state — e.g. priority_lengths —
+    /// without a raft round-trip).
+    pub fn store(&self) -> &QuorumStore {
+        &self.store
     }
 }
 

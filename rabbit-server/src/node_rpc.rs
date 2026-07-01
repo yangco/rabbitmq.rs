@@ -1,0 +1,370 @@
+//! Unified per-node Raft RPC transport.
+//!
+//! One TCP listener per node carries BOTH the metadata (`ClusterConfig`) Raft
+//! RPCs and every per-quorum-queue (`QuorumTypeConfig`) group's RPCs. The wire
+//! envelope tags them; per-quorum RPCs carry the queue name so the server
+//! dispatches to the right local raft handle via a shared registry.
+//!
+//! Wire: `[len:4 BE][bincode(NodeRpc)]` / `[len:4 BE][bincode(NodeReply)]`.
+//! bincode (not JSON) so openraft's integer-keyed `Membership::nodes` maps
+//! round-trip — see `rabbit-cluster/src/network.rs` for the same rationale.
+//!
+//! 对位: distributed Erlang `net_tcp` multiplexing all Raft groups on one port.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use openraft::error::{InstallSnapshotError, RaftError, RPCError, Unreachable};
+use openraft::network::{RaftNetwork, RaftNetworkFactory, RPCOption};
+use openraft::raft::{
+    AppendEntriesRequest, AppendEntriesResponse, InstallSnapshotRequest, InstallSnapshotResponse,
+    VoteRequest, VoteResponse,
+};
+use openraft::{BasicNode, Raft};
+use rabbit_cluster::ClusterConfig;
+use rabbit_quorum_queue::storage::QuorumTypeConfig;
+use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::RwLock;
+use tracing::{error, info, warn};
+
+type MetaRaft = Raft<ClusterConfig>;
+type QuorumRaftHandle = Raft<QuorumTypeConfig>;
+
+/// Process-wide registry: queue name → that group's local Raft handle.
+/// Inbound per-quorum RPCs dispatch through this.
+pub type QuorumRaftRegistry = Arc<RwLock<BTreeMap<String, QuorumRaftHandle>>>;
+
+/// Create an empty registry. Shared by the broker and passed to
+/// [`serve_node_rpc`]; quorum-queue actors insert their raft handle on start.
+pub fn new_quorum_registry() -> QuorumRaftRegistry {
+    Arc::new(RwLock::new(BTreeMap::new()))
+}
+
+// ---- Wire envelopes ----
+
+#[derive(Serialize, Deserialize, Debug)]
+enum NodeRpc {
+    ClusterMeta(MetaRpc),
+    Quorum { queue: String, rpc: QuorumRpc },
+}
+
+#[derive(Serialize, Deserialize, Debug)]
+enum MetaRpc {
+    AppendEntries(AppendEntriesRequest<ClusterConfig>),
+    Vote(VoteRequest<u64>),
+    InstallSnapshot(InstallSnapshotRequest<ClusterConfig>),
+}
+
+#[derive(Serialize, Deserialize, Debug)]
+enum QuorumRpc {
+    AppendEntries(AppendEntriesRequest<QuorumTypeConfig>),
+    Vote(VoteRequest<u64>),
+    InstallSnapshot(InstallSnapshotRequest<QuorumTypeConfig>),
+}
+
+#[derive(Serialize, Deserialize, Debug)]
+enum NodeReply {
+    ClusterMeta(MetaReply),
+    Quorum(QuorumReply),
+}
+
+#[derive(Serialize, Deserialize, Debug)]
+enum MetaReply {
+    AppendEntries(AppendEntriesResponse<u64>),
+    Vote(VoteResponse<u64>),
+    InstallSnapshot(InstallSnapshotResponse<u64>),
+    Error(String),
+}
+
+#[derive(Serialize, Deserialize, Debug)]
+enum QuorumReply {
+    AppendEntries(AppendEntriesResponse<u64>),
+    Vote(VoteResponse<u64>),
+    InstallSnapshot(InstallSnapshotResponse<u64>),
+    Error(String),
+}
+
+// ---- Framing ----
+
+async fn write_frame(stream: &mut TcpStream, payload: &[u8]) -> Result<(), String> {
+    let len = payload.len() as u32;
+    stream
+        .write_all(&len.to_be_bytes())
+        .await
+        .map_err(|e| format!("write len: {e}"))?;
+    stream
+        .write_all(payload)
+        .await
+        .map_err(|e| format!("write body: {e}"))?;
+    stream.flush().await.map_err(|e| format!("flush: {e}"))?;
+    Ok(())
+}
+
+async fn read_frame(stream: &mut TcpStream) -> Result<Vec<u8>, String> {
+    let mut len_buf = [0u8; 4];
+    stream
+        .read_exact(&mut len_buf)
+        .await
+        .map_err(|e| format!("read len: {e}"))?;
+    let len = u32::from_be_bytes(len_buf) as usize;
+    let mut buf = vec![0u8; len];
+    stream
+        .read_exact(&mut buf)
+        .await
+        .map_err(|e| format!("read body: {e}"))?;
+    Ok(buf)
+}
+
+/// Send one framed request, return the framed reply.
+async fn rpc_roundtrip(addr: &str, msg: &NodeRpc) -> Result<NodeReply, String> {
+    let mut stream = TcpStream::connect(addr)
+        .await
+        .map_err(|e| format!("connect to {addr}: {e}"))?;
+    let payload = bincode::serialize(msg).map_err(|e| format!("serialize: {e}"))?;
+    write_frame(&mut stream, &payload).await?;
+    let reply_buf = read_frame(&mut stream).await?;
+    bincode::deserialize(&reply_buf).map_err(|e| format!("deserialize reply: {e}"))
+}
+
+fn net_err<E: std::fmt::Display>(e: E) -> RPCError<u64, BasicNode, RaftError<u64>> {
+    RPCError::Unreachable(Unreachable::new(&openraft::anyerror::AnyError::error(e.to_string())))
+}
+
+fn net_err_snap<E: std::fmt::Display>(
+    e: E,
+) -> RPCError<u64, BasicNode, RaftError<u64, InstallSnapshotError>> {
+    RPCError::Unreachable(Unreachable::new(&openraft::anyerror::AnyError::error(e.to_string())))
+}
+
+// ---- Metadata (ClusterConfig) factory ----
+
+/// `RaftNetworkFactory<ClusterConfig>` that wraps metadata RPCs in
+/// `NodeRpc::ClusterMeta` and sends them to the target node's unified listener
+/// (its `BasicNode.addr`, the cluster bind port).
+#[derive(Clone, Default)]
+pub struct MetaFactory;
+
+#[derive(Clone)]
+pub struct MetaClient {
+    addr: String,
+}
+
+impl RaftNetworkFactory<ClusterConfig> for MetaFactory {
+    type Network = MetaClient;
+    async fn new_client(&mut self, _target: u64, node: &BasicNode) -> Self::Network {
+        MetaClient {
+            addr: node.addr.clone(),
+        }
+    }
+}
+
+impl RaftNetwork<ClusterConfig> for MetaClient {
+    async fn append_entries(
+        &mut self,
+        rpc: AppendEntriesRequest<ClusterConfig>,
+        _option: RPCOption,
+    ) -> Result<AppendEntriesResponse<u64>, RPCError<u64, BasicNode, RaftError<u64>>> {
+        match rpc_roundtrip(&self.addr, &NodeRpc::ClusterMeta(MetaRpc::AppendEntries(rpc))).await {
+            Ok(NodeReply::ClusterMeta(MetaReply::AppendEntries(r))) => Ok(r),
+            Ok(other) => Err(net_err(format!("unexpected reply: {other:?}"))),
+            Err(e) => Err(net_err(e)),
+        }
+    }
+    async fn install_snapshot(
+        &mut self,
+        rpc: InstallSnapshotRequest<ClusterConfig>,
+        _option: RPCOption,
+    ) -> Result<InstallSnapshotResponse<u64>, RPCError<u64, BasicNode, RaftError<u64, InstallSnapshotError>>> {
+        match rpc_roundtrip(&self.addr, &NodeRpc::ClusterMeta(MetaRpc::InstallSnapshot(rpc))).await {
+            Ok(NodeReply::ClusterMeta(MetaReply::InstallSnapshot(r))) => Ok(r),
+            Ok(other) => Err(net_err_snap(format!("unexpected reply: {other:?}"))),
+            Err(e) => Err(net_err_snap(e)),
+        }
+    }
+    async fn vote(
+        &mut self,
+        rpc: VoteRequest<u64>,
+        _option: RPCOption,
+    ) -> Result<VoteResponse<u64>, RPCError<u64, BasicNode, RaftError<u64>>> {
+        match rpc_roundtrip(&self.addr, &NodeRpc::ClusterMeta(MetaRpc::Vote(rpc))).await {
+            Ok(NodeReply::ClusterMeta(MetaReply::Vote(r))) => Ok(r),
+            Ok(other) => Err(net_err(format!("unexpected reply: {other:?}"))),
+            Err(e) => Err(net_err(e)),
+        }
+    }
+}
+
+// ---- Quorum-queue (QuorumTypeConfig) factory ----
+
+/// `RaftNetworkFactory<QuorumTypeConfig>` for one quorum queue. Wraps RPCs in
+/// `NodeRpc::Quorum { queue, rpc }` so the receiving node's server can dispatch
+/// to this queue's local raft handle via the registry.
+#[derive(Clone)]
+pub struct QuorumFactory {
+    pub queue: String,
+}
+
+#[derive(Clone)]
+pub struct QuorumClient {
+    queue: String,
+    addr: String,
+}
+
+impl RaftNetworkFactory<QuorumTypeConfig> for QuorumFactory {
+    type Network = QuorumClient;
+    async fn new_client(&mut self, _target: u64, node: &BasicNode) -> Self::Network {
+        QuorumClient {
+            queue: self.queue.clone(),
+            addr: node.addr.clone(),
+        }
+    }
+}
+
+impl RaftNetwork<QuorumTypeConfig> for QuorumClient {
+    async fn append_entries(
+        &mut self,
+        rpc: AppendEntriesRequest<QuorumTypeConfig>,
+        _option: RPCOption,
+    ) -> Result<AppendEntriesResponse<u64>, RPCError<u64, BasicNode, RaftError<u64>>> {
+        let msg = NodeRpc::Quorum {
+            queue: self.queue.clone(),
+            rpc: QuorumRpc::AppendEntries(rpc),
+        };
+        match rpc_roundtrip(&self.addr, &msg).await {
+            Ok(NodeReply::Quorum(QuorumReply::AppendEntries(r))) => Ok(r),
+            Ok(other) => Err(net_err(format!("unexpected reply: {other:?}"))),
+            Err(e) => Err(net_err(e)),
+        }
+    }
+    async fn install_snapshot(
+        &mut self,
+        rpc: InstallSnapshotRequest<QuorumTypeConfig>,
+        _option: RPCOption,
+    ) -> Result<InstallSnapshotResponse<u64>, RPCError<u64, BasicNode, RaftError<u64, InstallSnapshotError>>> {
+        let msg = NodeRpc::Quorum {
+            queue: self.queue.clone(),
+            rpc: QuorumRpc::InstallSnapshot(rpc),
+        };
+        match rpc_roundtrip(&self.addr, &msg).await {
+            Ok(NodeReply::Quorum(QuorumReply::InstallSnapshot(r))) => Ok(r),
+            Ok(other) => Err(net_err_snap(format!("unexpected reply: {other:?}"))),
+            Err(e) => Err(net_err_snap(e)),
+        }
+    }
+    async fn vote(
+        &mut self,
+        rpc: VoteRequest<u64>,
+        _option: RPCOption,
+    ) -> Result<VoteResponse<u64>, RPCError<u64, BasicNode, RaftError<u64>>> {
+        let msg = NodeRpc::Quorum {
+            queue: self.queue.clone(),
+            rpc: QuorumRpc::Vote(rpc),
+        };
+        match rpc_roundtrip(&self.addr, &msg).await {
+            Ok(NodeReply::Quorum(QuorumReply::Vote(r))) => Ok(r),
+            Ok(other) => Err(net_err(format!("unexpected reply: {other:?}"))),
+            Err(e) => Err(net_err(e)),
+        }
+    }
+}
+
+// ---- Server ----
+
+/// Start the unified per-node RPC server. `meta_raft` is this node's metadata
+/// raft handle (None on a pure-quorum test node); `registry` maps queue names
+/// to local quorum-raft handles. Runs until the listener errors.
+pub async fn serve_node_rpc(bind: &str, meta_raft: Option<MetaRaft>, registry: QuorumRaftRegistry) {
+    let listener = match TcpListener::bind(bind).await {
+        Ok(l) => {
+            info!(%bind, "node RPC listening");
+            l
+        }
+        Err(e) => {
+            error!(%bind, error = ?e, "failed to bind node RPC listener");
+            return;
+        }
+    };
+    loop {
+        match listener.accept().await {
+            Ok((mut stream, peer)) => {
+                let meta = meta_raft.clone();
+                let reg = registry.clone();
+                tokio::spawn(async move {
+                    if let Err(e) = handle_rpc(&mut stream, &meta, &reg).await {
+                        warn!(%peer, error = ?e, "node RPC handler error");
+                    }
+                });
+            }
+            Err(e) => {
+                error!(error = ?e, "node RPC accept failed");
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+        }
+    }
+}
+
+/// Handle one inbound RPC: read the envelope, dispatch, write the reply.
+async fn handle_rpc(
+    stream: &mut TcpStream,
+    meta: &Option<MetaRaft>,
+    registry: &QuorumRaftRegistry,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let buf = read_frame(stream).await?;
+    let msg: NodeRpc = bincode::deserialize(&buf)?;
+
+    let reply: NodeReply = match msg {
+        NodeRpc::ClusterMeta(rpc) => match meta {
+            Some(raft) => dispatch_meta(raft, rpc).await,
+            None => NodeReply::ClusterMeta(MetaReply::Error(
+                "no metadata raft on this node".into(),
+            )),
+        },
+        NodeRpc::Quorum { queue, rpc } => {
+            let raft = registry.read().await.get(&queue).cloned();
+            match raft {
+                Some(raft) => dispatch_quorum(&raft, rpc).await,
+                None => NodeReply::Quorum(QuorumReply::Error(format!("unknown queue: {queue}"))),
+            }
+        }
+    };
+
+    let payload = bincode::serialize(&reply)?;
+    write_frame(stream, &payload).await?;
+    Ok(())
+}
+
+async fn dispatch_meta(raft: &MetaRaft, rpc: MetaRpc) -> NodeReply {
+    match rpc {
+        MetaRpc::AppendEntries(r) => match raft.append_entries(r).await {
+            Ok(resp) => NodeReply::ClusterMeta(MetaReply::AppendEntries(resp)),
+            Err(e) => NodeReply::ClusterMeta(MetaReply::Error(format!("{e:?}"))),
+        },
+        MetaRpc::Vote(r) => match raft.vote(r).await {
+            Ok(resp) => NodeReply::ClusterMeta(MetaReply::Vote(resp)),
+            Err(e) => NodeReply::ClusterMeta(MetaReply::Error(format!("{e:?}"))),
+        },
+        MetaRpc::InstallSnapshot(r) => match raft.install_snapshot(r).await {
+            Ok(resp) => NodeReply::ClusterMeta(MetaReply::InstallSnapshot(resp)),
+            Err(e) => NodeReply::ClusterMeta(MetaReply::Error(format!("{e:?}"))),
+        },
+    }
+}
+
+async fn dispatch_quorum(raft: &QuorumRaftHandle, rpc: QuorumRpc) -> NodeReply {
+    match rpc {
+        QuorumRpc::AppendEntries(r) => match raft.append_entries(r).await {
+            Ok(resp) => NodeReply::Quorum(QuorumReply::AppendEntries(resp)),
+            Err(e) => NodeReply::Quorum(QuorumReply::Error(format!("{e:?}"))),
+        },
+        QuorumRpc::Vote(r) => match raft.vote(r).await {
+            Ok(resp) => NodeReply::Quorum(QuorumReply::Vote(resp)),
+            Err(e) => NodeReply::Quorum(QuorumReply::Error(format!("{e:?}"))),
+        },
+        QuorumRpc::InstallSnapshot(r) => match raft.install_snapshot(r).await {
+            Ok(resp) => NodeReply::Quorum(QuorumReply::InstallSnapshot(resp)),
+            Err(e) => NodeReply::Quorum(QuorumReply::Error(format!("{e:?}"))),
+        },
+    }
+}
