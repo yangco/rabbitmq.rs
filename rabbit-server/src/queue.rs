@@ -89,6 +89,22 @@ pub enum QueueMessage {
     Purge { reply: Option<ActorRef<ChannelMessage>> },
     /// Periodic batch-fsync of dirty segment files + WAL (P9).
     Sync,
+    /// Backing-queue stats query (management API). Reply with the current
+    /// depth + per-priority counts. Classic queues return an empty
+    /// `priority_lengths` (no per-priority tracking); quorum queues return
+    /// the SM's real counts.
+    StatsQuery { reply: tokio::sync::oneshot::Sender<QueueStats> },
+}
+
+/// Reply to `QueueMessage::StatsQuery`.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct QueueStats {
+    /// Total messages in the queue (backing depth).
+    #[serde(rename = "messages")]
+    pub len: usize,
+    /// `(priority, count)` for each non-empty priority bucket, highest first.
+    /// Empty for classic queues (which don't track per-priority counts).
+    pub priority_lengths: Vec<(u8, usize)>,
 }
 
 pub struct QueueState {
@@ -435,6 +451,14 @@ impl Actor for Queue {
                     let _ = b.sync();
                 }
                 let _ = state.broker.read().unwrap().sync_wal();
+            }
+            QueueMessage::StatsQuery { reply } => {
+                // Classic queues track no per-priority counts.
+                let stats = QueueStats {
+                    len: state.messages.len(),
+                    priority_lengths: Vec::new(),
+                };
+                let _ = reply.send(stats);
             }
         }
         Ok(())

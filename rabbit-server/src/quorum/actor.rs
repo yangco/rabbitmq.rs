@@ -15,7 +15,7 @@ use ractor::{Actor, ActorProcessingErr, ActorRef};
 use tracing::{debug, warn};
 
 use crate::channel::ChannelMessage;
-use crate::queue::{Consumer, MsgId, QueueMessage};
+use crate::queue::{Consumer, MsgId, QueueMessage, QueueStats};
 use crate::queue_policy::QueuePolicy;
 use crate::quorum::config_from_policy;
 
@@ -635,6 +635,21 @@ impl Actor for QuorumQueue {
                 // on leader-gain so the new leader re-delivers re-queued msgs.
                 Self::drain_dead_letters(state).await;
                 Self::pump_deliveries(state).await;
+            }
+            QueueMessage::StatsQuery { reply } => {
+                // Forward to the SM's QueryStats (raft-replicated read) and
+                // surface the priority counts. Errors → empty stats.
+                let stats = match state
+                    .raft
+                    .submit(rabbit_quorum_queue::QuorumCommand::QueryStats)
+                    .await
+                {
+                    Ok(rabbit_quorum_queue::ApplyOutcome::Stats { len, priority_lengths }) => {
+                        QueueStats { len, priority_lengths }
+                    }
+                    _ => QueueStats { len: 0, priority_lengths: Vec::new() },
+                };
+                let _ = reply.send(stats);
             }
         }
         Ok(())

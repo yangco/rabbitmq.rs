@@ -21,6 +21,7 @@ pub async fn serve_management(bind: &str, broker: SharedBroker) {
         .route("/api/overview", get(overview))
         .route("/api/exchanges", get(list_exchanges))
         .route("/api/queues", get(list_queues))
+        .route("/api/queues/:name/stats", get(queue_stats_handler))
         .route("/api/bindings", get(list_bindings))
         .route("/api/definitions", get(definitions))
         .route("/api/cluster/status", get(cluster_status_handler))
@@ -324,4 +325,30 @@ async fn metrics(State(broker): State<SharedBroker>) -> impl IntoResponse {
         [(axum::http::header::CONTENT_TYPE, "text/plain; version=0.0.4")],
         body,
     )
+}
+
+/// `GET /api/queues/:name/stats` — backing depth + per-priority counts.
+///
+/// 对位: deps/rabbitmq_management `/queues/<name>` exposes `priority_lengths`
+/// for quorum queues. Classic queues return an empty list. The depth comes
+/// from a one-shot stats query to the queue actor.
+async fn queue_stats_handler(
+    State(broker): State<SharedBroker>,
+    axum::extract::Path(name): axum::extract::Path<String>,
+) -> axum::response::Response {
+    let actor = broker.read().unwrap().queue_actors.get(&name).cloned();
+    let Some(actor) = actor else {
+        return (axum::http::StatusCode::NOT_FOUND, format!("no such queue: {name}")).into_response();
+    };
+    let (tx, rx) = tokio::sync::oneshot::channel::<crate::queue::QueueStats>();
+    if actor
+        .send_message(crate::queue::QueueMessage::StatsQuery { reply: tx })
+        .is_err()
+    {
+        return (axum::http::StatusCode::INTERNAL_SERVER_ERROR, "queue actor unavailable").into_response();
+    }
+    match tokio::time::timeout(std::time::Duration::from_millis(500), rx).await {
+        Ok(Ok(stats)) => (axum::http::StatusCode::OK, axum::Json(stats)).into_response(),
+        _ => (axum::http::StatusCode::INTERNAL_SERVER_ERROR, "stats query timed out").into_response(),
+    }
 }
