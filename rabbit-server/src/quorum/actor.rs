@@ -275,6 +275,14 @@ impl QuorumQueue {
         args: &QuorumQueueArgs,
     ) -> Result<rabbit_quorum_queue::QuorumRaft, ActorProcessingErr> {
         let meta_raft = args.broker.read().unwrap().raft.clone();
+        // Disk-backed store so the queue survives broker restart. Single-node
+        // unit brokers (no data_dir) stay in-memory.
+        let dir = args
+            .broker
+            .read()
+            .unwrap()
+            .data_dir()
+            .map(|d| d.quorum_dir(&args.name));
         let raft = match meta_raft {
             Some(meta_raft) => {
                 let members: std::collections::BTreeMap<u64, rabbit_quorum_queue::storage::Node> =
@@ -297,14 +305,15 @@ impl QuorumQueue {
                     queue: args.name.clone(),
                 };
                 let qr = if min_voter == Some(args.node_id) {
-                    rabbit_quorum_queue::QuorumRaft::bootstrap_group(
+                    rabbit_quorum_queue::QuorumRaft::bootstrap_group_with(
                         args.node_id,
                         members,
                         factory,
+                        dir.clone(),
                     )
                     .await
                 } else {
-                    rabbit_quorum_queue::QuorumRaft::join_group(args.node_id, factory).await
+                    rabbit_quorum_queue::QuorumRaft::join_group_with(args.node_id, factory, dir.clone()).await
                 };
                 let qr = qr.map_err(|e| {
                     warn!(error = %e, "quorum raft bootstrap failed");
@@ -326,12 +335,16 @@ impl QuorumQueue {
                 qr
             }
             None => {
-                rabbit_quorum_queue::QuorumRaft::bootstrap_single(args.node_id, args.addr.clone())
-                    .await
-                    .map_err(|e| {
-                        warn!(error = %e, "quorum raft bootstrap failed");
-                        ActorProcessingErr::from(e)
-                    })?
+                rabbit_quorum_queue::QuorumRaft::bootstrap_single_with(
+                    args.node_id,
+                    args.addr.clone(),
+                    dir.clone(),
+                )
+                .await
+                .map_err(|e| {
+                    warn!(error = %e, "quorum raft bootstrap failed");
+                    ActorProcessingErr::from(e)
+                })?
             }
         };
         Ok(raft)
@@ -352,15 +365,18 @@ impl Actor for QuorumQueue {
         // Wrap so every `state.raft.submit(...)` forwards to the leader when
         // this node is not it (a client may connect to any cluster node).
         let raft = crate::node_rpc::ForwardingRaft::new(qr, args.name.clone());
-        // Seed the SM with the parsed config (priority / TTL / delivery_limit
-        // / DLX). UpdateConfig also resizes the priority buckets. On a joiner
-        // node this forwards to the leader (where the config already lives).
-        let config = config_from_policy(&args.policy);
-        if let Err(e) = raft
-            .submit(rabbit_quorum_queue::QuorumCommand::UpdateConfig { config })
-            .await
-        {
-            warn!(error = %e, "quorum UpdateConfig failed");
+        // Seed the SM with the parsed config ONLY on first boot. On restart the
+        // persisted config (and its messages) is correct; re-submitting would
+        // resize the buckets and drop them. On a joiner this forwards to the
+        // leader, where the real config already lives via the seed's submit.
+        if raft.needs_config().await {
+            let config = config_from_policy(&args.policy);
+            if let Err(e) = raft
+                .submit(rabbit_quorum_queue::QuorumCommand::UpdateConfig { config })
+                .await
+            {
+                warn!(error = %e, "quorum UpdateConfig failed");
+            }
         }
         // Periodic Sync tick: drives TTL expiry + dead-letter drain
         // (ExpireAndDrain). The classic queue only spawns this when a

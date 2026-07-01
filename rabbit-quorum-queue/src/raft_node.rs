@@ -82,11 +82,13 @@ pub struct QuorumRaft {
 }
 
 impl QuorumRaft {
-    /// Build a Raft instance with a caller-supplied network factory, without
-    /// initializing membership. Shared by seed and joining paths.
+    /// Build a Raft instance with a caller-supplied network factory and an
+    /// optional persistence dir, without initializing membership. Shared by
+    /// seed, joining, and restart paths.
     async fn build_with_network<N: RaftNetworkFactory<QuorumTypeConfig>>(
         node_id: NodeId,
         network: N,
+        dir: Option<std::path::PathBuf>,
     ) -> Result<(Raft<QuorumTypeConfig>, QuorumStore), Box<dyn std::error::Error + Send + Sync>> {
         let config = Arc::new(
             Config {
@@ -99,8 +101,12 @@ impl QuorumRaft {
         );
         // `QuorumStore` is cheaply cloneable (inner state behind an
         // `Arc<RwLock<..>>`); the two clones share backing state, mirroring
-        // `rabbit_cluster::MemStore`.
-        let store = QuorumStore::new();
+        // `rabbit_cluster::MemStore`. When `dir` is Some the store is
+        // disk-backed (survives restart).
+        let store = match dir {
+            Some(d) => QuorumStore::open(d)?,
+            None => QuorumStore::new(),
+        };
         let raft = Raft::new(node_id, config, network, store.clone(), store.clone())
             .await
             .map_err(|e| format!("Raft::new failed: {e:?}"))?;
@@ -113,12 +119,25 @@ impl QuorumRaft {
         node_id: NodeId,
         addr: String,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
-        let (raft, store) = Self::build_with_network(node_id, QuorumNetwork).await?;
-        let mut members = BTreeMap::new();
-        members.insert(node_id, Node { addr });
-        raft.initialize(members)
-            .await
-            .map_err(|e| format!("Raft::initialize failed: {e:?}"))?;
+        Self::bootstrap_single_with(node_id, addr, None).await
+    }
+
+    /// Like [`bootstrap_single`](Self::bootstrap_single) but disk-backed.
+    /// Skips `initialize` when the store already holds a group (restart).
+    pub async fn bootstrap_single_with(
+        node_id: NodeId,
+        addr: String,
+        dir: Option<std::path::PathBuf>,
+    ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        let (raft, store) = Self::build_with_network(node_id, QuorumNetwork, dir).await?;
+        // Initialize only on first boot; a reopened store already has the group.
+        if store.is_empty().await {
+            let mut members = BTreeMap::new();
+            members.insert(node_id, Node { addr });
+            raft.initialize(members)
+                .await
+                .map_err(|e| format!("Raft::initialize failed: {e:?}"))?;
+        }
         Ok(QuorumRaft { raft, store })
     }
 
@@ -131,10 +150,23 @@ impl QuorumRaft {
         members: BTreeMap<NodeId, Node>,
         network: N,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
-        let (raft, store) = Self::build_with_network(node_id, network).await?;
-        raft.initialize(members)
-            .await
-            .map_err(|e| format!("Raft::initialize failed: {e:?}"))?;
+        Self::bootstrap_group_with(node_id, members, network, None).await
+    }
+
+    /// Like [`bootstrap_group`](Self::bootstrap_group) but disk-backed. Skips
+    /// `initialize` on restart (the store already holds the group + members).
+    pub async fn bootstrap_group_with<N: RaftNetworkFactory<QuorumTypeConfig>>(
+        node_id: NodeId,
+        members: BTreeMap<NodeId, Node>,
+        network: N,
+        dir: Option<std::path::PathBuf>,
+    ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        let (raft, store) = Self::build_with_network(node_id, network, dir).await?;
+        if store.is_empty().await {
+            raft.initialize(members)
+                .await
+                .map_err(|e| format!("Raft::initialize failed: {e:?}"))?;
+        }
         Ok(QuorumRaft { raft, store })
     }
 
@@ -145,7 +177,16 @@ impl QuorumRaft {
         node_id: NodeId,
         network: N,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
-        let (raft, store) = Self::build_with_network(node_id, network).await?;
+        Self::join_group_with(node_id, network, None).await
+    }
+
+    /// Like [`join_group`](Self::join_group) but disk-backed.
+    pub async fn join_group_with<N: RaftNetworkFactory<QuorumTypeConfig>>(
+        node_id: NodeId,
+        network: N,
+        dir: Option<std::path::PathBuf>,
+    ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        let (raft, store) = Self::build_with_network(node_id, network, dir).await?;
         Ok(QuorumRaft { raft, store })
     }
 

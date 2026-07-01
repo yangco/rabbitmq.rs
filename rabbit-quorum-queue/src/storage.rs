@@ -19,6 +19,7 @@
 
 use std::io::Cursor;
 use std::ops::RangeBounds;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use openraft::storage::{
@@ -81,6 +82,23 @@ impl RaftSnapshotBuilder<QuorumTypeConfig> for QuorumSnapshotBuilder {
 #[derive(Clone)]
 pub struct QuorumStore {
     inner: Arc<tokio::sync::RwLock<QuorumStoreInner>>,
+    /// On-disk persistence dir (`<data_dir>/quorum/<queue>`). None = pure
+    /// in-memory (unit tests). When Some, every mutating op writes through to
+    /// `<dir>/store.json` so the queue survives broker restart.
+    dir: Option<PathBuf>,
+}
+
+/// Persistable subset of [`QuorumStoreInner`] (everything except the in-flight
+/// `snapshot` cache, which is rebuilt on demand). serde_json'd to store.json.
+#[derive(Serialize, Deserialize)]
+struct QuorumPersisted {
+    log: Vec<Entry<QuorumTypeConfig>>,
+    last_purged: Option<LogId<NodeId>>,
+    committed: Option<LogId<NodeId>>,
+    vote: Option<Vote<NodeId>>,
+    last_applied: Option<LogId<NodeId>>,
+    last_membership: StoredMembership<NodeId, Node>,
+    sm: QuorumStateMachine,
 }
 
 struct QuorumStoreInner {
@@ -95,9 +113,9 @@ struct QuorumStoreInner {
 }
 
 impl QuorumStore {
-    /// New store with an empty default state machine (max_priority: None).
-    /// Real configuration arrives via `QuorumCommand::UpdateConfig` when the
-    /// queue is declared.
+    /// New in-memory store (no persistence) with an empty default state
+    /// machine. Real configuration arrives via `QuorumCommand::UpdateConfig`
+    /// when the queue is declared. For a durable store use [`QuorumStore::open`].
     pub fn new() -> Self {
         Self {
             inner: Arc::new(tokio::sync::RwLock::new(QuorumStoreInner {
@@ -110,12 +128,97 @@ impl QuorumStore {
                 last_membership: StoredMembership::default(),
                 snapshot: None,
             })),
+            dir: None,
+        }
+    }
+
+    /// Open (or create) a durable store rooted at `dir`. Existing state is
+    /// loaded from `<dir>/store.json`; subsequent mutations persist through.
+    pub fn open(dir: PathBuf) -> std::io::Result<Self> {
+        let path = dir.join("store.json");
+        let inner = match std::fs::read(&path) {
+            Ok(bytes) => {
+                let p: QuorumPersisted = serde_json::from_slice(&bytes).map_err(|e| {
+                    std::io::Error::other(format!("decode {}: {e}", path.display()))
+                })?;
+                QuorumStoreInner {
+                    log: p.log,
+                    last_purged: p.last_purged,
+                    committed: p.committed,
+                    vote: p.vote,
+                    sm: p.sm,
+                    last_applied: p.last_applied,
+                    last_membership: p.last_membership,
+                    snapshot: None,
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                // First boot: empty store. Ensure the dir exists for later writes.
+                std::fs::create_dir_all(&dir)?;
+                QuorumStoreInner {
+                    log: Vec::new(),
+                    last_purged: None,
+                    committed: None,
+                    vote: None,
+                    sm: QuorumStateMachine::new(QueueConfig::default()),
+                    last_applied: None,
+                    last_membership: StoredMembership::default(),
+                    snapshot: None,
+                }
+            }
+            Err(e) => return Err(e),
+        };
+        Ok(Self { inner: Arc::new(tokio::sync::RwLock::new(inner)), dir: Some(dir) })
+    }
+
+    /// Serialize the inner state to `<dir>/store.json` atomically (tmp + rename).
+    /// Called under the write lock from each mutating op; no-op when `dir` is None.
+    fn persist_locked(inner: &QuorumStoreInner, dir: &Option<PathBuf>) {
+        let Some(dir) = dir else { return };
+        let data = QuorumPersisted {
+            log: inner.log.clone(),
+            last_purged: inner.last_purged,
+            committed: inner.committed,
+            vote: inner.vote,
+            last_applied: inner.last_applied,
+            last_membership: inner.last_membership.clone(),
+            sm: inner.sm.clone(),
+        };
+        // Best-effort: a failed persist logs but does not panic. openraft
+        // treats a store as the source of truth; surfacing the IO error from
+        // every trait method would force a wider error-handling change that
+        // the in-memory reference impl (MemStore) also avoids.
+        let bytes = match serde_json::to_vec(&data) {
+            Ok(b) => b,
+            Err(e) => {
+                tracing::warn!(error = %e, "quorum store: encode failed");
+                return;
+            }
+        };
+        let tmp = dir.join("store.json.tmp");
+        let final_path = dir.join("store.json");
+        if let Err(e) = std::fs::write(&tmp, &bytes).and_then(|_| std::fs::rename(&tmp, &final_path)) {
+            tracing::warn!(error = %e, "quorum store: persist failed");
         }
     }
 
     /// Read-only view of the state machine's priority_lengths snapshot.
     pub async fn priority_lengths(&self) -> Vec<(u8, usize)> {
         self.inner.read().await.sm.priority_lengths()
+    }
+
+    /// True when the store holds no applied log (first boot). Used to decide
+    /// whether a Raft group needs `initialize` (a freshly opened store does; a
+    /// reopened one already has the group and must NOT re-initialize).
+    pub async fn is_empty(&self) -> bool {
+        let inner = self.inner.read().await;
+        inner.log.is_empty() && inner.last_applied.is_none()
+    }
+
+    /// Whether an `UpdateConfig` has ever been applied. The host seeds config
+    /// only when this is false (avoids clobbering the persisted config on restart).
+    pub async fn configured(&self) -> bool {
+        self.inner.read().await.sm.configured
     }
 }
 
@@ -188,7 +291,9 @@ impl RaftLogStorage<QuorumTypeConfig> for QuorumStore {
         }
     }
     async fn save_vote(&mut self, vote: &Vote<NodeId>) -> Result<(), StorageError<NodeId>> {
-        self.inner.write().await.vote = Some(*vote);
+        let mut inner = self.inner.write().await;
+        inner.vote = Some(*vote);
+        Self::persist_locked(&inner, &self.dir);
         Ok(())
     }
     async fn read_vote(&mut self) -> Result<Option<Vote<NodeId>>, StorageError<NodeId>> {
@@ -198,7 +303,9 @@ impl RaftLogStorage<QuorumTypeConfig> for QuorumStore {
         &mut self,
         committed: Option<LogId<NodeId>>,
     ) -> Result<(), StorageError<NodeId>> {
-        self.inner.write().await.committed = committed;
+        let mut inner = self.inner.write().await;
+        inner.committed = committed;
+        Self::persist_locked(&inner, &self.dir);
         Ok(())
     }
     async fn read_committed(&mut self) -> Result<Option<LogId<NodeId>>, StorageError<NodeId>> {
@@ -221,15 +328,20 @@ impl RaftLogStorage<QuorumTypeConfig> for QuorumStore {
             }
             inner.log[idx] = entry;
         }
+        Self::persist_locked(&inner, &self.dir);
         callback.log_io_completed(Ok(()));
         Ok(())
     }
     async fn truncate(&mut self, log_id: LogId<NodeId>) -> Result<(), StorageError<NodeId>> {
-        self.inner.write().await.log.truncate(log_id.index as usize);
+        let mut inner = self.inner.write().await;
+        inner.log.truncate(log_id.index as usize);
+        Self::persist_locked(&inner, &self.dir);
         Ok(())
     }
     async fn purge(&mut self, log_id: LogId<NodeId>) -> Result<(), StorageError<NodeId>> {
-        self.inner.write().await.last_purged = Some(log_id);
+        let mut inner = self.inner.write().await;
+        inner.last_purged = Some(log_id);
+        Self::persist_locked(&inner, &self.dir);
         Ok(())
     }
 }
@@ -266,6 +378,7 @@ impl RaftStateMachine<QuorumTypeConfig> for QuorumStore {
             inner.last_applied = Some(entry.log_id);
             results.push(res);
         }
+        Self::persist_locked(&inner, &self.dir);
         Ok(results)
     }
 
@@ -298,6 +411,7 @@ impl RaftStateMachine<QuorumTypeConfig> for QuorumStore {
         inner.sm = snap.sm;
         inner.last_applied = snap.last_applied;
         inner.last_membership = snap.last_membership;
+        Self::persist_locked(&inner, &self.dir);
         Ok(())
     }
 
@@ -438,6 +552,36 @@ mod tests {
             .expect("get_current_snapshot")
             .expect("snapshot present");
         assert_eq!(snap.meta.last_log_id, Some(LogId::new(CommittedLeaderId::new(1, 1), 2)));
+    }
+
+    #[tokio::test]
+    async fn disk_store_survives_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_path_buf();
+
+        // First boot: open, push config + an enqueue through `apply`.
+        let mut store = QuorumStore::open(path.clone()).unwrap();
+        store
+            .apply(vec![
+                entry(1, EntryPayload::Normal(QuorumCommand::UpdateConfig { config: cfg() })),
+                entry(2, EntryPayload::Normal(QuorumCommand::Enqueue {
+                    enqueuer: 1,
+                    seq: 1,
+                    msg: msg(0, 3),
+                })),
+            ])
+            .await
+            .unwrap();
+        assert_eq!(store.priority_lengths().await.len(), 1);
+
+        // "Restart": reopen from the same dir; the SM must be restored.
+        let reopened = QuorumStore::open(path).unwrap();
+        let lengths = reopened.priority_lengths().await;
+        assert_eq!(
+            lengths.iter().cloned().collect::<std::collections::HashMap<_, _>>().get(&3),
+            Some(&1usize),
+            "enqueued msg must survive reopen (disk-backed SM)"
+        );
     }
 
     #[tokio::test]

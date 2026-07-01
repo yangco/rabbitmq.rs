@@ -20,6 +20,10 @@ pub struct QuorumStateMachine {
     pub next_msg_id: MsgId,
     /// Dead-lettered messages the host must route to the DLX. Drained by host.
     pub dead_letter: Vec<(Msg, String)>,
+    /// Whether an `UpdateConfig` has ever been applied. The host uses this to
+    /// seed config on first boot without clobbering the persisted config (and
+    /// its messages) on restart. Persisted with the SM.
+    pub configured: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -39,6 +43,7 @@ impl QuorumStateMachine {
             enqueuer_seq: HashMap::new(),
             next_msg_id: 1,
             dead_letter: Vec::new(),
+            configured: false,
         }
     }
 
@@ -116,6 +121,7 @@ impl QuorumStateMachine {
                 }
                 self.buckets = new_buckets;
                 self.config = config;
+                self.configured = true;
                 ApplyOutcome::Ok
             }
             // Task 2.6: Return (requeue to own-priority tail + delivery_count

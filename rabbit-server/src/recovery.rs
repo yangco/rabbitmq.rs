@@ -57,7 +57,23 @@ pub async fn recover_into(broker: &SharedBroker, data_dir: &DataDir) -> std::io:
                 exclusive,
                 auto_delete,
             } => {
-                if let Err(e) =
+                // Disk-self-describing: a quorum queue leaves a `<data>/quorum/<name>/`
+                // dir (created by QuorumStore::open on first boot). If present,
+                // reopen it as a quorum queue (disk-backed SM survives restart);
+                // otherwise recover as a classic queue.
+                if data_dir.quorum_dir(&name).exists() {
+                    let node_id = std::env::var("RABBITMQ_RS_NODE_ID")
+                        .ok()
+                        .and_then(|s| s.parse::<u64>().ok())
+                        .unwrap_or(1);
+                    let addr = std::env::var("RABBITMQ_RS_RAFT_ADDR")
+                        .unwrap_or_else(|_| "127.0.0.1:0".into());
+                    if let Err(e) =
+                        Broker::spawn_quorum_actor(broker.clone(), &name, node_id, addr).await
+                    {
+                        warn!(error = %e, queue = %name, "quorum queue recovery failed");
+                    }
+                } else if let Err(e) =
                     recover_queue(broker, data_dir, &name, durable, exclusive, auto_delete).await
                 {
                     warn!(error = ?e, queue = %name, "queue recovery failed");

@@ -201,6 +201,13 @@ impl ForwardingRaft {
         &self.raft
     }
 
+    /// True when the SM has not yet seen an `UpdateConfig` (first boot). The
+    /// host seeds config only then, avoiding clobbering the persisted config
+    /// (and its messages) on restart.
+    pub async fn needs_config(&self) -> bool {
+        !self.raft.store().configured().await
+    }
+
     /// Submit through the raft group, forwarding to the leader if this node is
     /// not it. Signature matches `QuorumRaft::submit` so call sites are
     /// unchanged when the field type swaps to `ForwardingRaft`.

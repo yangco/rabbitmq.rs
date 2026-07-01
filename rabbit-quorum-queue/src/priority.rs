@@ -41,7 +41,16 @@ impl PriorityBuckets {
         }
     }
 
-    pub fn push(&mut self, msg: Msg) {
+    pub fn push(&mut self, mut msg: Msg) {
+        // Clamp to the highest configured bucket (parity with RabbitMQ, which
+        // caps message priority at x-max-priority). Also prevents an
+        // out-of-bounds index when the queue's `max_priority` is small / None
+        // (single bucket at index 0) — e.g. before a replicated UpdateConfig
+        // arrives, or a queue declared without x-max-priority.
+        let max = self.buckets.len().saturating_sub(1);
+        if (msg.priority as usize) > max {
+            msg.priority = max as u8;
+        }
         let p = msg.priority as usize;
         self.set_bit(msg.priority);
         self.counts[p] += 1;
