@@ -7,6 +7,10 @@
 
 - **Quorum Queue 多节点 + 经典队列移除**：quorum 成为唯一队列类型（经典/镜像队列 + SegmentStore crate 删除，6→5 crate）。具备 Raft 复制、bincode 统一传输、leader 自动转发、3 节点 kill-leader 故障转移、声明复制、单/多节点重启恢复（quorum SM + metadata raft 均落盘）、严格优先级 + 按 priority 统计 + 优先级感知过期、basic.get、DLX/TTL/delivery_limit。`x-queue-type=classic` 降级（warn），`exclusive` 声明拒绝（406）。
 
+## 与 RabbitMQ 4.2 的功能差距（2026-07-02 普查）
+
+详见 [`docs/gap-analysis-vs-rabbitmq-4.2.md`](../gap-analysis-vs-rabbitmq-4.2.md)。按 9 个功能域逐项核查了实现现状。最大缺口：**MQTT/STOMP、Stream 队列类型、TLS 安全、AMQP 1.0 实质投递**整个领域缺失；管理 UI / 维度化指标 / 权限粒度等部分缺。后续工作按该文档的优先级排序选取。
+
 ## 依赖关系与排序
 
 ```

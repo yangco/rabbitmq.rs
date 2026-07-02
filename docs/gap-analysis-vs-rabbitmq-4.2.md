@@ -1,0 +1,132 @@
+# rabbitmq.rs 与 RabbitMQ 4.2 功能差距分析
+
+日期：2026-07-02。基准：RabbitMQ 4.2（最新主线）。目的：系统梳理 rabbitmq.rs 相对 RabbitMQ 4.2 的功能缺口，作为后续路线图的输入。
+
+状态图例：✅ 已实现并验证 ｜ 🟡 部分（有骨架但不全）｜ ❌ 缺失。
+
+**当前定位（一句话）：** rabbitmq.rs 的 **AMQP 0-9-1 + Quorum Queue** 核心（单/多节点 raft、严格优先级、DLX/TTL、故障转移、重启恢复、basic.get）与 4.2 对齐度最高；其余——尤其 Stream 队列、MQTT、TLS 安全、AMQP 1.0 实质、管理 UI——差距很大。
+
+---
+
+## 1. 协议支持
+
+| 能力 | 状态 | 说明 / 证据 |
+|---|---|---|
+| AMQP 0-9-1 | ✅ | 完整 codec（codegen 自 RabbitMQ JSON spec）+ 握手状态机 + 全方法派发。`amqp-codec/`、`rabbit-server/src/connection/reader.rs`、`rabbit-server/src/channel.rs` |
+| AMQP 1.0 | 🟡 | codec 在（`amqp10-codec/`，frame/performative/types），broker 有监听但**只记日志不入队**（`amqp10/mod.rs` 的 Transfer 分支仅 log），无出站投递、无 modified outcome、credit 字段存而不用 |
+| AMQP 1.0 over WebSocket | ❌ | 全仓库无 websocket/tungstenite 依赖 |
+| MQTT（3.1.1 / v5） | ❌ | 无 codec、无监听（仅文档提及） |
+| STOMP | ❌ | 无 codec、无监听 |
+| Streams 协议 | 🟡 | `stream-codec/`（28 命令）+ `:5552` 监听（`stream/mod.rs`），publish/subscribe/offset/credit 全有；但流日志是**每连接独立内存 `Vec`**——不跨连接共享、不持久、不复制的 |
+
+## 2. 队列类型
+
+| 能力 | 状态 | 说明 / 证据 |
+|---|---|---|
+| Classic（含镜像 CMQ） | ✅ 已移除 | 符合 4.0+ 方向。`x-queue-type=classic` 降级（warn），`exclusive` 声明拒绝（406）。`rabbit-queue-classic` crate 已删 |
+| Quorum Queue | ✅ | raft 复制（openraft）、磁盘持久（`QuorumStore::open` → `<data>/quorum/<name>/store.json`）、严格优先级（bitmap O(1) 取最高）、按优先级统计（`priority_lengths`）、优先级保序重投递（requeue 到原优先级尾）、跨优先级过期扫描、delivery_limit、basic.get（`CheckoutOne`）。`rabbit-quorum-queue/` + `rabbit-server/src/quorum/` |
+| Stream 队列类型 | ❌ | **有 Streams 协议，无 Stream 队列类型**（追加日志 + 回放 + 长期保留，独立于协议） |
+
+## 3. 路由与消息处理
+
+| 能力 | 状态 | 说明 / 证据 |
+|---|---|---|
+| 四种 Exchange（direct/fanout/topic/headers） | ✅ | `rabbit-core/src/metadata.rs`：`route()`（direct/fanout/topic + 默认交换按队列名）+ `route_with_headers()`（headers `x-match` all/any）+ topic `*`/`#` 匹配；含单测 |
+| Stream SQL 过滤 + Bloom filter | ❌ | 无（4.2 主打的高选择性过滤，>4M msg/s，完全没有） |
+| AMQP 1.0 filter expressions | ❌ | 无 application-properties 过滤；`amqp10/mod.rs` 的 Attach 忽略 filter 字段 |
+
+## 4. 可靠性保证
+
+| 能力 | 状态 | 说明 / 证据 |
+|---|---|---|
+| 消费者确认（手动/自动） | ✅ | Settle/Return/Discard；basic.get 走保留 `CONSUMER_ID_GET`。`quorum/actor.rs`、`state.rs` |
+| 发布者确认 | ✅ | confirm.select + 每发布 raft apply 后 basic.ack。`channel.rs` |
+| 持久化队列与消息 | 🟡 | 全部消息 raft 复制 + 落盘；**无 transient/非持久选项**（quorum 唯一，delivery_mode 被忽略——所有消息都存活） |
+| 死信（DLX） | ✅ | `x-dead-letter-exchange/routing-key`；reason：expired/rejected/delivery_limit；带 `x-death` 头。`queue_policy.rs` 解析 + `actor.rs::drain_dead_letters` |
+| 延迟重试递增退避 | 🟡 | 只有 `delivery_limit` 硬丢弃；**无 backoff/退避计时**（requeue 立即到队尾） |
+| 消费者超时（x-consumer-timeout） | ❌ | 无（未确认消息的可配置超时） |
+| 恢复快照 + 快照节流 | 🟡 | openraft 快照构建/安装有（`QuorumStore::take_snapshot`/`build_snapshot`/`install_snapshot`）；**无节流**（恢复速度未优化） |
+
+## 5. 高可用与集群
+
+| 能力 | 状态 | 说明 / 证据 |
+|---|---|---|
+| 集群成员/动态加入 | ✅ | `rabbit-ctl join-cluster` + `POST /api/cluster/join`（add_learner → change_membership）；metadata raft 复制 + 落盘 + 日志重放重建 |
+| Khepri（Raft 元数据存储） | 🟡 | 自研 `MemStore`（openraft 复制 + 落盘 `<data>/cluster/` + 重放重建 SM），精神等价但**非 Khepri 路径树 API**；Mnesia 从未移植 |
+| K8s / 节点发现 | ❌ | 仅手动 join，无 peer discovery |
+| Local Shovel | ❌ | 无 |
+| 蓝绿部署 | ❌ | 无 |
+
+## 6. 性能优化
+
+| 能力 | 状态 | 说明 / 证据 |
+|---|---|---|
+| Lazy Queue | ❌ | 随 classic 删除；quorum 总是落盘（算"天然 lazy"，但无 `x-queue-mode=lazy` 显式模式） |
+| Quorum 日志读取卸载到 channel | ❌ | **所有操作走单 `QuorumQueue` actor 的 `raft.submit` 串行点**，读写未分离（吞吐瓶颈）。`quorum/actor.rs` |
+| Stream read-ahead（`stream.read_ahead`） | ❌ | `stream/mod.rs` 是内存 `Vec` 全扫描，无预取 |
+
+## 7. 安全
+
+| 能力 | 状态 | 说明 / 证据 |
+|---|---|---|
+| TLS / mTLS | ❌ | 纯 TCP，无 rustls/openssl；AMQP/Stream/管理端口全明文 |
+| X.509 证书认证 | ❌ | SASL 仅 PLAIN/AMQPLAIN；EXTERNAL 被拒（`connection/auth.rs`） |
+| 配置加密值 | ❌ | 密码明文存（`auth_store.rs`） |
+| CORS 加固 | ❌ | 管理 API 无 CORS、无认证，绑 `0.0.0.0:15672` |
+| 用户/权限/vhost 隔离 | 🟡 | 有 guest/guest（SASL PLAIN）；**vhost 不强制**（`reader.rs:451` 接受任意 vhost），无 read/write/configure 权限粒度，无 vhost 注册表 |
+
+## 8. 管理与运维
+
+| 能力 | 状态 | 说明 / 证据 |
+|---|---|---|
+| 管理 UI | ❌ | 仅 JSON API，无前端资源 |
+| rabbitmqadmin v2 / CLI | 🟡 | `rabbit-ctl` **只有 `join-cluster`** |
+| HTTP 管理 API | 🟡 | overview/exchanges/queues/bindings/cluster status/join/`queues/:name/stats`；**缺** users/permissions/vhosts/connections/channels/aliveness-test、写操作、policy |
+| Prometheus 指标 | 🟡 | 仅 3 个粗粒度 gauge（队列/交换/绑定总数）；缺 per-queue 深度、publish/deliver/ack 计数等标准维度 |
+| 定义导入/导出 | 🟡 | export 有（浅，无 users/perms/vhosts）；**import 无** |
+
+## 9. 扩展性
+
+| 能力 | 状态 | 说明 / 证据 |
+|---|---|---|
+| 插件机制 | ❌ | 无（无动态加载、无插件 trait） |
+| Federation / 横向扩展 | ❌ | 无 |
+
+---
+
+## 关键缺口（按影响排序）
+
+### A. 整个领域缺失（最大缺口）
+
+1. **MQTT / STOMP** — 两个主流协议完全没有（codec + 监听 + 桥接到队列）。
+2. **Stream 队列类型** — 有协议皮、无真正的追加日志队列（持久/复制/保留/回放）。4.x 主力场景之一。
+3. **TLS / 安全** — 整个领域近乎空白（明文传输、明文密码、无 vhost/权限强制、管理 API 裸奔）。**生产不可用**。
+4. **AMQP 1.0 实质** — codec 在但 broker 不投递；4.2 已把 AMQP 1.0 作核心协议（modified outcome、细粒度流控、filter expressions 全缺）。
+
+### B. 功能性缺口（已有但不全）
+
+5. AMQP 1.0 真实投递 + modified outcome + filter expressions。
+6. 消费者超时、延迟重试退避（delivery_limit 之外的重试节奏控制）。
+7. 管理面：UI、rabbitmqadmin 全套、HTTP 写操作、Prometheus 维度化指标、definitions 导入。
+8. Stream SQL / Bloom 过滤（高性能订阅过滤）。
+
+### C. 运维 / 规模化缺口
+
+9. K8s 节点发现、Shovel、蓝绿部署、Federation。
+10. Quorum 读写路径分离（单 actor 串行点是吞吐瓶颈）。
+
+---
+
+## 附：探查中发现的代码/文档 bug
+
+- `rabbit-quorum-queue/src/storage.rs:8-12` 头注释仍写 "in-memory"，实际已落盘（stale 注释，建议删除/改写）。
+- `/api/queues` 列表的 `messages`/`messages_ready`/`consumers` 硬编码 `0`（`management.rs` 内有 TODO；单队列深度走 `/api/queues/:name/stats` 才是实时的）。
+
+---
+
+## 已具备能力一览（正向记录）
+
+- AMQP 0-9-1 全方法、4 种 exchange、publisher confirms、consumer ack/nack、basic.get、basic.qos、tx、prefetch。
+- Quorum Queue：多节点 raft 复制（统一 bincode per-node RPC）、leader 自动转发、3 节点 kill-leader 故障转移、声明复制 + 和解、单/多节点重启恢复（quorum SM + metadata raft 均落盘）、严格优先级 + 按优先级统计 + 跨优先级过期、delivery_limit、DLX（含 x-death 头）。
+- 集群动态加入（CLI + HTTP）、metadata raft、`/api/cluster/*`、Prometheus（粗）。
+- classic/CMQ 已移除（与 4.0+ 一致）。
