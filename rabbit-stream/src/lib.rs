@@ -5,7 +5,9 @@
 //! deleted on ack), and may be replayed. Retention advances a monotonic
 //! `first_offset`; publishers dedup by `(publisher, publishing_id)`.
 
+pub mod raft_node;
 pub mod state;
+pub mod storage;
 pub mod types;
 
 pub use types::*;
