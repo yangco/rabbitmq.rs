@@ -9,6 +9,7 @@ members = [
     "rabbit-core",
     "rabbit-cluster",
     "rabbit-quorum-queue",
+    "rabbit-stream",
     "rabbit-server",
     "rabbit-ctl",
 ]

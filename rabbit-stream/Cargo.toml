@@ -1,0 +1,19 @@
+[package]
+name = "rabbit-stream"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Stream queue: Raft-replicated append-only log state machine"
+
+[dependencies]
+rabbitmq-common = { path = "../rabbitmq-common" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+openraft = { version = "0.9.23", features = ["serde", "storage-v2"] }
+bytes = { workspace = true, features = ["serde"] }
+tokio = { workspace = true, features = ["sync"] }
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile = "3"
