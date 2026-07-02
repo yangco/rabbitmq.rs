@@ -67,6 +67,8 @@ fn any_error() -> openraft::anyerror::AnyError {
 // ---- StreamRaft wrapper ----
 
 /// Raft group wrapper around `openraft::Raft<StreamTypeConfig>` for one stream.
+/// Clone: both `Raft` and `StreamStore` are cheaply cloneable (Arc-backed).
+#[derive(Clone)]
 pub struct StreamRaft {
     raft: Raft<StreamTypeConfig>,
     store: StreamStore,

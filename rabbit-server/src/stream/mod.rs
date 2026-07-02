@@ -2,23 +2,36 @@
 //!
 //! 对位: deps/rabbitmq_stream/src/rabbit_stream.erl.
 //! Listens on :5552, handles the Stream binary protocol.
+//! Streams are backed by `rabbit_stream::StreamRaft` (per-stream raft group) —
+//! shared across connections via a process-wide `StreamRegistry`.
 
 use std::collections::HashMap;
-use std::sync::Arc;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tracing::{debug, error, info, warn};
+
+use bytes::Bytes;
 
 use stream_codec::command;
 use stream_codec::constants::{cmd, code};
 use stream_codec::{Frame, PROTOCOL_HEADER};
 
 use crate::auth_store::SharedUserStore;
+use crate::broker::SharedBroker;
+use crate::node_rpc::{StreamFactory, StreamRegistry};
 
 pub const DEFAULT_STREAM_BIND: &str = "0.0.0.0:5552";
 
-pub async fn serve_stream(bind: &str, users: SharedUserStore) {
+/// Start the Stream listener. `registry` is the process-wide map of stream
+/// raft handles (shared across connections); `broker` is used for CREATE_STREAM
+/// (metadata raft DeclareStream + stream raft seed/join).
+pub async fn serve_stream(
+    bind: &str,
+    users: SharedUserStore,
+    registry: StreamRegistry,
+    broker: SharedBroker,
+) {
     let listener = match TcpListener::bind(bind).await {
         Ok(l) => { info!(%bind, "Stream listener started"); l }
         Err(e) => { error!(%bind, error = ?e, "failed to bind Stream listener"); return; }
@@ -28,8 +41,10 @@ pub async fn serve_stream(bind: &str, users: SharedUserStore) {
             Ok((sock, _peer)) => {
                 let _ = sock.set_nodelay(true);
                 let users = users.clone();
+                let reg = registry.clone();
+                let brk = broker.clone();
                 tokio::spawn(async move {
-                    if let Err(e) = handle_connection(sock, users).await {
+                    if let Err(e) = handle_connection(sock, users, reg, brk).await {
                         warn!(error = ?e, "Stream connection error");
                     }
                 });
@@ -42,12 +57,19 @@ pub async fn serve_stream(bind: &str, users: SharedUserStore) {
     }
 }
 
-type StreamLog = Vec<(u64, Vec<u8>)>;
-type StreamStore = Arc<tokio::sync::RwLock<HashMap<String, StreamLog>>>;
+/// Per-connection state: subscriber cursors + publisher mapping.
+struct ConnState {
+    /// sub_id to (stream_name, next_offset cursor).
+    subscribers: HashMap<u8, (String, u64)>,
+    /// publisher_id to stream_name.
+    publishers: HashMap<u8, String>,
+}
 
 async fn handle_connection(
     sock: TcpStream,
     users: SharedUserStore,
+    registry: StreamRegistry,
+    broker: SharedBroker,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let (mut reader, mut writer) = sock.into_split();
     let mut buf = vec![0u8; 65536];
@@ -56,7 +78,7 @@ async fn handle_connection(
     // Phase 1: RIQP handshake (4 bytes) — optional for rstream clients.
     let mut header = [0u8; 4];
     reader.read_exact(&mut header).await?;
-    if header == PROTOCOL_HEADER {
+    if header == *PROTOCOL_HEADER {
         writer.write_all(PROTOCOL_HEADER).await?;
         info!("Stream RIQP handshake done");
     } else {
@@ -64,10 +86,10 @@ async fn handle_connection(
         accumulated.extend_from_slice(&header);
     }
 
-    let streams: StreamStore = Arc::new(tokio::sync::RwLock::new(HashMap::new()));
-    let mut subscribers: HashMap<u8, (String, u64)> = HashMap::new();
-    let mut publishers: HashMap<u8, String> = HashMap::new();
-    let mut offsets: HashMap<(String, String), u64> = HashMap::new();
+    let mut state = ConnState {
+        subscribers: HashMap::new(),
+        publishers: HashMap::new(),
+    };
     let mut next_corr: u32 = 0;
 
     loop {
@@ -77,7 +99,6 @@ async fn handle_connection(
         while let Some((frame, consumed)) = Frame::decode(&accumulated) {
             accumulated.drain(..consumed);
 
-            // Extract correlation_id for commands that carry one.
             let (corr_id, post_corr_payload) = if frame.response {
                 (0u32, frame.payload.as_slice())
             } else {
@@ -86,13 +107,12 @@ async fn handle_connection(
                     None => (0, frame.payload.as_slice()),
                 }
             };
-            // Use corr_id from the frame if we read one, else our counter.
             let corr = if corr_id > 0 { corr_id } else { next_corr.wrapping_add(1) };
             next_corr = next_corr.max(corr);
 
             let responses = process(
                 &frame, corr, post_corr_payload,
-                &users, &streams, &mut subscribers, &mut publishers, &mut offsets,
+                &users, &registry, &broker, &mut state,
             ).await;
 
             for resp in responses {
@@ -105,16 +125,64 @@ async fn handle_connection(
     Ok(())
 }
 
+/// Ensure a stream raft group exists in the registry (CREATE_STREAM). Mirrors
+/// the quorum seed/join-by-min-voter pattern.
+async fn ensure_stream(name: &str, broker: &SharedBroker, registry: &StreamRegistry) {
+    if registry.read().await.contains_key(name) {
+        return;
+    }
+    let node_id = std::env::var("RABBITMQ_RS_NODE_ID")
+        .ok().and_then(|s| s.parse::<u64>().ok()).unwrap_or(1);
+    let addr = std::env::var("RABBITMQ_RS_RAFT_ADDR")
+        .unwrap_or_else(|_| "127.0.0.1:0".into());
+    // Extract everything from the broker guard, then drop it BEFORE any await
+    // (std::sync::RwLockReadGuard is not Send, so it can't cross an await).
+    let (dir, meta_raft) = {
+        let b = broker.read().unwrap();
+        (b.data_dir().map(|d| d.stream_dir(name)), b.raft.clone())
+    };
+    let factory = StreamFactory { stream: name.to_string() };
+    let raft_result = match &meta_raft {
+        Some(mr) => {
+            let members: std::collections::BTreeMap<u64, rabbit_stream::storage::Node> =
+                mr.metrics().borrow()
+                    .membership_config.membership().nodes()
+                    .map(|(id, n)| (*id, n.clone())).collect();
+            let min_voter = mr.metrics().borrow()
+                .membership_config.membership().voter_ids().min();
+            if min_voter == Some(node_id) {
+                rabbit_stream::StreamRaft::bootstrap_group_with(node_id, members, factory, dir).await
+            } else {
+                rabbit_stream::StreamRaft::join_group_with(node_id, factory, dir).await
+            }
+        }
+        None => {
+            rabbit_stream::StreamRaft::bootstrap_single_with(node_id, addr, dir).await
+        }
+    };
+    match raft_result {
+        Ok(raft) => {
+            if !raft.store().configured().await {
+                let _ = raft.submit(rabbit_stream::StreamCommand::UpdateConfig {
+                    config: rabbit_stream::StreamConfig::default(),
+                }).await;
+            }
+            registry.write().await.insert(name.to_string(), raft);
+            info!(stream = %name, "Stream raft group created");
+        }
+        Err(e) => error!(stream = %name, error = %e, "failed to create stream raft group"),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn process(
     frame: &Frame,
     corr: u32,
     payload: &[u8],
     users: &SharedUserStore,
-    streams: &StreamStore,
-    subscribers: &mut HashMap<u8, (String, u64)>,
-    publishers: &mut HashMap<u8, String>,
-    offsets: &mut HashMap<(String, String), u64>,
+    registry: &StreamRegistry,
+    broker: &SharedBroker,
+    state: &mut ConnState,
 ) -> Vec<Frame> {
     debug!(cmd = frame.command_id, corr, "Stream command");
     match frame.command_id {
@@ -131,98 +199,90 @@ async fn process(
         }
         cmd::SASL_AUTHENTICATE => {
             let (mechanism, response) = command::decode_sasl_authenticate(payload);
-            let auth_ok = if mechanism == "PLAIN" {
-                auth_plain(&response, users)
-            } else { false };
-            let auth_frame = Frame::response(
-                cmd::SASL_AUTHENTICATE,
-                command::encode_sasl_authenticate_response(corr, auth_ok),
-            );
+            let auth_ok = if mechanism == "PLAIN" { auth_plain(&response, users) } else { false };
+            let auth_frame = Frame::response(cmd::SASL_AUTHENTICATE, command::encode_sasl_authenticate_response(corr, auth_ok));
             if auth_ok {
-                // Server proactively sends Tune after successful auth.
-                vec![
-                    auth_frame,
-                    Frame::notification(cmd::TUNE, command::encode_tune(1048576, 60)),
-                ]
-            } else {
-                vec![auth_frame]
-            }
+                vec![auth_frame, Frame::notification(cmd::TUNE, command::encode_tune(1048576, 60))]
+            } else { vec![auth_frame] }
         }
-        cmd::TUNE => {
-            // Client's Tune response after our proactive Tune — no reply needed.
-            vec![]
-        }
-        cmd::OPEN => {
-            vec![Frame::response(cmd::OPEN, command::encode_open_response(corr))]
-        }
+        cmd::TUNE => { vec![] }
+        cmd::OPEN => { vec![Frame::response(cmd::OPEN, command::encode_open_response(corr))] }
         cmd::CREATE_STREAM => {
             let name = command::decode_stream_name(payload);
-            streams.write().await.entry(name.clone()).or_default();
-            info!(stream = %name, "Stream created");
+            ensure_stream(&name, broker, registry).await;
+            // Also replicate via metadata raft (so other nodes spawn a replica).
+            let meta_raft = broker.read().unwrap().raft.clone();
+            if let Some(raft) = &meta_raft {
+                let _ = raft.client_write(rabbit_cluster::MetaRequest::DeclareStream {
+                    name: name.clone(), max_length_bytes: None, max_age_ms: None,
+                }).await;
+            }
             vec![Frame::response(cmd::CREATE_STREAM, command::encode_simple_response(corr, code::OK))]
         }
         cmd::DELETE_STREAM => {
             let name = command::decode_stream_name(payload);
-            streams.write().await.remove(&name);
+            registry.write().await.remove(&name);
+            let meta_raft = broker.read().unwrap().raft.clone();
+            if let Some(raft) = &meta_raft {
+                let _ = raft.client_write(rabbit_cluster::MetaRequest::DeleteStream { name }).await;
+            }
             vec![Frame::response(cmd::DELETE_STREAM, command::encode_simple_response(corr, code::OK))]
         }
         cmd::DECLARE_PUBLISHER => {
             let (pid, _ref, stream) = command::decode_declare_publisher(payload);
-            publishers.insert(pid, stream);
+            state.publishers.insert(pid, stream);
             vec![Frame::response(cmd::DECLARE_PUBLISHER, command::encode_simple_response(corr, code::OK))]
         }
         cmd::DELETE_PUBLISHER => {
             let pid = payload.first().copied().unwrap_or(0);
-            publishers.remove(&pid);
+            state.publishers.remove(&pid);
             vec![Frame::response(cmd::DELETE_PUBLISHER, command::encode_simple_response(corr, code::OK))]
         }
         cmd::QUERY_PUBLISHER_SEQUENCE => {
-            // rstream calls this before publishing to get the last sequence.
-            // For MVP we always return sequence=0 (fresh publisher).
-            vec![Frame::response(
-                cmd::QUERY_PUBLISHER_SEQUENCE,
-                command::encode_query_publisher_sequence_response(corr, 0),
-            )]
+            vec![Frame::response(cmd::QUERY_PUBLISHER_SEQUENCE, command::encode_query_publisher_sequence_response(corr, 0))]
         }
         cmd::PUBLISH => {
             let (pid, messages) = command::decode_publish(payload);
-            let stream_name = publishers.get(&pid).cloned().unwrap_or_default();
+            let stream_name = state.publishers.get(&pid).cloned().unwrap_or_default();
             if !stream_name.is_empty() {
-                let mut store = streams.write().await;
-                let log = store.entry(stream_name.clone()).or_default();
-                let ids: Vec<u64> = messages.iter().map(|(id, _)| *id).collect();
-                for (id, body) in &messages {
-                    log.push((*id, body.clone()));
-                }
-                debug!(stream = %stream_name, count = messages.len(), "Published");
-                vec![Frame::notification(cmd::PUBLISH_CONFIRM, command::encode_publish_confirm(pid, &ids))]
+                if let Some(raft) = registry.read().await.get(&stream_name).cloned() {
+                    let ids: Vec<u64> = messages.iter().map(|(id, _)| *id).collect();
+                    for (id, body) in &messages {
+                        let _ = raft.submit(rabbit_stream::StreamCommand::Append {
+                            publisher: pid as u64,
+                            publishing_id: *id,
+                            body: Bytes::copy_from_slice(body),
+                            properties: Bytes::new(),
+                        }).await;
+                    }
+                    debug!(stream = %stream_name, count = messages.len(), "Published");
+                    vec![Frame::notification(cmd::PUBLISH_CONFIRM, command::encode_publish_confirm(pid, &ids))]
+                } else { vec![] }
             } else { vec![] }
         }
         cmd::SUBSCRIBE => {
             let (sub_id, stream, _off_type, _off) = command::decode_subscribe(payload);
-            let store = streams.read().await;
-            let start = store.get(&stream).map(|l| l.len()).unwrap_or(0) as u64;
-            drop(store);
-            subscribers.insert(sub_id, (stream, start));
+            // MVP: start from first_offset (the retention window start).
+            let start = if let Some(raft) = registry.read().await.get(&stream).cloned() {
+                raft.store().first_offset().await
+            } else { 0 };
+            state.subscribers.insert(sub_id, (stream, start));
             vec![Frame::response(cmd::SUBSCRIBE, command::encode_simple_response(corr, code::OK))]
         }
         cmd::UNSUBSCRIBE => {
             let sub_id = payload.first().copied().unwrap_or(0);
-            subscribers.remove(&sub_id);
+            state.subscribers.remove(&sub_id);
             vec![Frame::response(cmd::UNSUBSCRIBE, command::encode_simple_response(corr, code::OK))]
         }
         cmd::CREDIT => {
             let (sub_id, credit) = command::decode_credit(payload);
-            if let Some((stream, offset)) = subscribers.get_mut(&sub_id) {
-                let store = streams.read().await;
-                if let Some(log) = store.get(stream) {
-                    let start = (*offset as usize).min(log.len());
-                    let end = (start + credit as usize).min(log.len());
-                    if start < end {
-                        let bodies: Vec<Vec<u8>> = log[start..end].iter().map(|(_, b)| b.clone()).collect();
-                        let deliver_offset = start as u64;
-                        drop(store);
-                        *offset = end as u64;
+            if let Some((stream, offset)) = state.subscribers.get_mut(&sub_id) {
+                if let Some(raft) = registry.read().await.get(stream).cloned() {
+                    let records = raft.store().read_from(*offset, credit as usize).await;
+                    if !records.is_empty() {
+                        let bodies: Vec<Vec<u8>> = records.iter().map(|r| r.body.to_vec()).collect();
+                        let deliver_offset = *offset;
+                        *offset = records.last().unwrap().offset + 1;
                         return vec![Frame::notification(cmd::DELIVER,
                             command::encode_deliver(sub_id, deliver_offset, &bodies))];
                     }
@@ -232,26 +292,30 @@ async fn process(
         }
         cmd::STORE_OFFSET => {
             let (reference, stream, offset) = command::decode_store_offset(payload);
-            offsets.insert((reference, stream), offset);
+            if let Some(raft) = registry.read().await.get(&stream).cloned() {
+                let _ = raft.submit(rabbit_stream::StreamCommand::StoreOffset {
+                    name: reference, stream, offset,
+                }).await;
+            }
             vec![]
         }
         cmd::QUERY_OFFSET => {
             let (reference, stream) = command::decode_query_offset(payload);
-            let offset = offsets.get(&(reference, stream)).copied().unwrap_or(0);
+            let offset = if let Some(raft) = registry.read().await.get(&stream).cloned() {
+                match raft.submit(rabbit_stream::StreamCommand::QueryOffset { name: reference, stream }).await {
+                    Ok(rabbit_stream::ApplyOutcome::Offset { offset }) => offset,
+                    _ => 0,
+                }
+            } else { 0 };
             vec![Frame::response(cmd::QUERY_OFFSET, command::encode_query_offset_response(corr, offset))]
         }
         cmd::HEARTBEAT => { vec![Frame::notification(cmd::HEARTBEAT, vec![])] }
-        cmd::CLOSE => {
-            vec![Frame::response(cmd::CLOSE, command::encode_close_response(corr))]
-        }
+        cmd::CLOSE => { vec![Frame::response(cmd::CLOSE, command::encode_close_response(corr))] }
         cmd::METADATA => {
             let names = command::decode_metadata_streams(payload);
             vec![Frame::response(cmd::METADATA, command::encode_metadata_response(corr, "127.0.0.1", 5552, &names))]
         }
-        other => {
-            warn!(cmd = other, "unhandled Stream command");
-            vec![]
-        }
+        other => { warn!(cmd = other, "unhandled Stream command"); vec![] }
     }
 }
 

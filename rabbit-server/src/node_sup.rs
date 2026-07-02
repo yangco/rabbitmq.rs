@@ -111,8 +111,10 @@ impl Actor for NodeSup {
         if config.stream_enabled {
             let stream_bind = config.stream_listeners_tcp_default.clone();
             let stream_users = crate::auth_store::default_store();
+            let stream_registry = broker.read().unwrap().stream_registry.clone();
+            let stream_broker = broker.clone();
             tokio::spawn(async move {
-                crate::stream::serve_stream(&stream_bind, stream_users).await;
+                crate::stream::serve_stream(&stream_bind, stream_users, stream_registry, stream_broker).await;
             });
         }
 

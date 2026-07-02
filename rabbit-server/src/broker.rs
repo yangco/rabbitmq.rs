@@ -32,6 +32,10 @@ pub struct Broker {
     /// Process-wide registry of per-quorum-queue Raft handles, keyed by queue
     /// name. Inbound quorum RPCs dispatch through it (`node_rpc::serve_node_rpc`).
     pub quorum_registry: crate::node_rpc::QuorumRaftRegistry,
+    /// Process-wide registry of per-stream Raft handles (StreamRaft). The stream
+    /// protocol handler reads/submits through this; inbound RPCs dispatch via
+    /// `serve_node_rpc`.
+    pub stream_registry: crate::node_rpc::StreamRegistry,
     /// Metadata Raft store (cluster mode). The reconciliation loop reads
     /// applied queue metadata from it to spawn actors for queues declared on
     /// other nodes. None in standalone mode.
@@ -47,6 +51,7 @@ impl Default for Broker {
             data_dir: None,
             raft: None,
             quorum_registry: crate::node_rpc::new_quorum_registry(),
+            stream_registry: crate::node_rpc::new_stream_registry(),
             meta_store: None,
         }
     }
@@ -73,6 +78,7 @@ impl Broker {
             data_dir: Some(data_dir),
             raft: None,
             quorum_registry: crate::node_rpc::new_quorum_registry(),
+            stream_registry: crate::node_rpc::new_stream_registry(),
             meta_store: None,
         })))
     }

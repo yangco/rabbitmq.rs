@@ -37,7 +37,7 @@ async fn two_nodes_replicate_stream_append() {
         .await
         .expect("bootstrap_group A");
     let reg_a = new_stream_registry();
-    reg_a.write().await.insert(stream.clone(), raft_a.raft().clone());
+    reg_a.write().await.insert(stream.clone(), raft_a.clone());
     {
         let pa = pa.clone();
         let reg = reg_a.clone();
@@ -51,7 +51,7 @@ async fn two_nodes_replicate_stream_append() {
         .await
         .expect("join_group B");
     let reg_b = new_stream_registry();
-    reg_b.write().await.insert(stream.clone(), raft_b.raft().clone());
+    reg_b.write().await.insert(stream.clone(), raft_b.clone());
     {
         let pb = pb.clone();
         let reg = reg_b.clone();

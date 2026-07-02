@@ -32,7 +32,6 @@ use tracing::{error, info, warn};
 
 type MetaRaft = Raft<ClusterConfig>;
 type QuorumRaftHandle = Raft<QuorumTypeConfig>;
-type StreamRaftHandle = Raft<StreamTypeConfig>;
 
 /// Process-wide registry: queue name → that group's local Raft handle.
 /// Inbound per-quorum RPCs dispatch through this.
@@ -44,9 +43,10 @@ pub fn new_quorum_registry() -> QuorumRaftRegistry {
     Arc::new(RwLock::new(BTreeMap::new()))
 }
 
-/// Process-wide registry: stream name → that stream's local Raft handle.
-/// Inbound per-stream RPCs dispatch through this (mirror of QuorumRaftRegistry).
-pub type StreamRegistry = Arc<RwLock<BTreeMap<String, StreamRaftHandle>>>;
+/// Process-wide registry: stream name to that stream's `StreamRaft` (raft handle
+/// and store). Inbound per-stream RPCs dispatch through `.raft()`; the protocol
+/// handler reads via `.store()` and submits via `.submit()`.
+pub type StreamRegistry = Arc<RwLock<BTreeMap<String, rabbit_stream::StreamRaft>>>;
 
 /// Create an empty stream registry.
 pub fn new_stream_registry() -> StreamRegistry {
@@ -598,7 +598,8 @@ async fn dispatch_quorum(raft: &QuorumRaftHandle, rpc: QuorumRpc) -> NodeReply {
     }
 }
 
-async fn dispatch_stream(raft: &StreamRaftHandle, rpc: StreamRpc) -> NodeReply {
+async fn dispatch_stream(stream_raft: &rabbit_stream::StreamRaft, rpc: StreamRpc) -> NodeReply {
+    let raft = stream_raft.raft();
     match rpc {
         StreamRpc::AppendEntries(r) => match raft.append_entries(r).await {
             Ok(resp) => NodeReply::Stream(StreamReply::AppendEntries(resp)),

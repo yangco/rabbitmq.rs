@@ -38,6 +38,8 @@ pub enum MetaRequest {
     DeleteQueue { name: String },
     Bind { queue: String, exchange: String, routing_key: String },
     Unbind { queue: String, exchange: String, routing_key: String },
+    DeclareStream { name: String, max_length_bytes: Option<u64>, max_age_ms: Option<u64> },
+    DeleteStream { name: String },
 }
 
 #[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
@@ -52,6 +54,9 @@ pub struct MetaStateMachine {
     /// Queue name → queue type ("classic" | "quorum"), replicated so every
     /// node can spawn the right actor on reconciliation.
     pub queue_types: BTreeMap<String, String>,
+    /// Stream name → (max_length_bytes, max_age_ms) config, replicated so every
+    /// node can spawn the stream raft group on reconciliation.
+    pub streams: BTreeMap<String, (Option<u64>, Option<u64>)>,
     last_applied: Option<LogId<NodeId>>,
     last_membership: StoredMembership<NodeId, Node>,
 }
@@ -97,6 +102,12 @@ impl MetaStateMachine {
                 if let Some(binds) = self.meta.bindings.get_mut(exchange) {
                     binds.retain(|b| !(b.queue == *queue && b.routing_key == *routing_key));
                 }
+            }
+            MetaRequest::DeclareStream { name, max_length_bytes, max_age_ms } => {
+                self.streams.insert(name.clone(), (*max_length_bytes, *max_age_ms));
+            }
+            MetaRequest::DeleteStream { name } => {
+                self.streams.remove(name);
             }
         }
         MetaResponse { ok: true }
@@ -210,6 +221,8 @@ impl MemStore {
     pub async fn get_queue_primaries(&self) -> BTreeMap<String, NodeId> { self.inner.read().await.sm.queue_primaries.clone() }
     /// Queue name → replicated queue type ("classic" | "quorum").
     pub async fn get_queue_types(&self) -> BTreeMap<String, String> { self.inner.read().await.sm.queue_types.clone() }
+    /// Stream name → (max_length_bytes, max_age_ms) config.
+    pub async fn get_streams(&self) -> BTreeMap<String, (Option<u64>, Option<u64>)> { self.inner.read().await.sm.streams.clone() }
 }
 impl Default for MemStore { fn default() -> Self { Self::new() } }
 

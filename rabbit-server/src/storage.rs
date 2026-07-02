@@ -39,6 +39,10 @@ impl DataDir {
     pub fn cluster_dir(&self) -> PathBuf {
         self.root.join("cluster")
     }
+    /// Per-stream Raft persistence dir: `<root>/stream/<name>/`.
+    pub fn stream_dir(&self, name: &str) -> PathBuf {
+        self.root.join("stream").join(name)
+    }
     pub fn meta_wal(&self) -> PathBuf {
         self.root.join("meta.wal")
     }
