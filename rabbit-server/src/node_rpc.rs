@@ -53,6 +53,16 @@ pub fn new_stream_registry() -> StreamRegistry {
     Arc::new(RwLock::new(BTreeMap::new()))
 }
 
+/// Process-wide single-active-consumer groups: (stream, consumer_name) →
+/// ordered queue of global subscriber ids; the front is the active consumer.
+/// Shared across stream connections.
+pub type StreamGroups = Arc<std::sync::Mutex<std::collections::HashMap<(String, String), std::collections::VecDeque<u64>>>>;
+
+/// Create an empty stream groups map.
+pub fn new_stream_groups() -> StreamGroups {
+    Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
 // ---- Wire envelopes ----
 
 #[derive(Serialize, Deserialize, Debug)]

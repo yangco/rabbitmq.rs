@@ -6,6 +6,7 @@
 //! shared across connections via a process-wide `StreamRegistry`.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -19,7 +20,10 @@ use stream_codec::{Frame, PROTOCOL_HEADER};
 
 use crate::auth_store::SharedUserStore;
 use crate::broker::SharedBroker;
-use crate::node_rpc::{StreamFactory, StreamRegistry};
+use crate::node_rpc::{StreamFactory, StreamGroups, StreamRegistry};
+
+/// Global unique subscriber id (across connections) for single-active groups.
+static NEXT_SUB_GLOBAL: AtomicU64 = AtomicU64::new(1);
 
 pub const DEFAULT_STREAM_BIND: &str = "0.0.0.0:5552";
 
@@ -57,11 +61,19 @@ pub async fn serve_stream(
     }
 }
 
+/// One subscriber entry.
+struct Subscriber {
+    stream: String,
+    offset: u64,
+    filter: Option<String>,
+    global_id: u64,
+    /// consumer_name when single-active-consumer is enabled.
+    group: Option<String>,
+}
+
 /// Per-connection state: subscriber cursors + publisher mapping.
 struct ConnState {
-    /// sub_id → (stream_name, next_offset cursor, optional body-contains filter).
-    subscribers: HashMap<u8, (String, u64, Option<String>)>,
-    /// publisher_id → stream_name.
+    subscribers: HashMap<u8, Subscriber>,
     publishers: HashMap<u8, String>,
 }
 
@@ -90,6 +102,7 @@ async fn handle_connection(
         subscribers: HashMap::new(),
         publishers: HashMap::new(),
     };
+    let groups = broker.read().unwrap().stream_groups.clone();
     let mut next_corr: u32 = 0;
 
     loop {
@@ -112,12 +125,21 @@ async fn handle_connection(
 
             let responses = process(
                 &frame, corr, post_corr_payload,
-                &users, &registry, &broker, &mut state,
+                &users, &registry, &broker, &groups, &mut state,
             ).await;
 
             for resp in responses {
                 let encoded = resp.encode();
                 writer.write_all(&encoded).await?;
+            }
+        }
+    }
+    // Cleanup: remove this connection's subscribers from single-active groups.
+    for sub in state.subscribers.values() {
+        if let Some(ref name) = sub.group {
+            let key = (sub.stream.clone(), name.clone());
+            if let Some(q) = groups.lock().unwrap().get_mut(&key) {
+                q.retain(|&id| id != sub.global_id);
             }
         }
     }
@@ -182,6 +204,7 @@ async fn process(
     users: &SharedUserStore,
     registry: &StreamRegistry,
     broker: &SharedBroker,
+    groups: &StreamGroups,
     state: &mut ConnState,
 ) -> Vec<Frame> {
     debug!(cmd = frame.command_id, corr, "Stream command");
@@ -263,11 +286,25 @@ async fn process(
         cmd::SUBSCRIBE => {
             let (sub_id, stream, _off_type, _off, _credit, props) = command::decode_subscribe(payload);
             let filter = props.iter().find(|(k, _)| k == "filter").map(|(_, v)| v.clone());
+            let group = if props.iter().any(|(k, v)| k == "single active consumer" && v == "true") {
+                props.iter().find(|(k, _)| k == "name").map(|(_, v)| v.clone())
+            } else { None };
             // MVP: start from first_offset (the retention window start).
             let start = if let Some(raft) = registry.read().await.get(&stream).cloned() {
                 raft.store().first_offset().await
             } else { 0 };
-            state.subscribers.insert(sub_id, (stream, start, filter));
+            let global_id = NEXT_SUB_GLOBAL.fetch_add(1, Ordering::Relaxed);
+            if let Some(ref name) = group {
+                groups
+                    .lock()
+                    .unwrap()
+                    .entry((stream.clone(), name.clone()))
+                    .or_default()
+                    .push_back(global_id);
+            }
+            state.subscribers.insert(sub_id, Subscriber {
+                stream, offset: start, filter, global_id, group,
+            });
             vec![Frame::response(cmd::SUBSCRIBE, command::encode_simple_response(corr, code::OK))]
         }
         cmd::UNSUBSCRIBE => {
@@ -277,7 +314,23 @@ async fn process(
         }
         cmd::CREDIT => {
             let (sub_id, credit) = command::decode_credit(payload);
-            if let Some((stream, offset, filter)) = state.subscribers.get_mut(&sub_id) {
+            if let Some(sub) = state.subscribers.get_mut(&sub_id) {
+                // Single-active-consumer: only the front of the group delivers.
+                if let Some(ref name) = sub.group {
+                    let key = (sub.stream.clone(), name.clone());
+                    let is_active = groups
+                        .lock()
+                        .unwrap()
+                        .get(&key)
+                        .map(|q| q.front() == Some(&sub.global_id))
+                        .unwrap_or(false);
+                    if !is_active {
+                        return vec![]; // not the active consumer — skip
+                    }
+                }
+                let stream = &sub.stream;
+                let offset = &mut sub.offset;
+                let filter = &sub.filter;
                 if let Some(raft) = registry.read().await.get(stream).cloned() {
                     // Scan a wider window than `credit` to account for filtered-out
                     // records, then deliver only matches (up to `credit`).
