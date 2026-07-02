@@ -57,7 +57,7 @@ impl StreamStateMachine {
                 self.configured = true;
                 ApplyOutcome::Ok
             }
-            StreamCommand::Append { publisher, publishing_id, body, properties } => {
+            StreamCommand::Append { publisher, publishing_id, body, properties, filter_values } => {
                 let key = (publisher, publishing_id);
                 if let Some(off) = self.seen_offset(&key) {
                     return ApplyOutcome::Duplicate { offset: off };
@@ -70,6 +70,7 @@ impl StreamStateMachine {
                     publishing_id,
                     body: body.clone(),
                     properties,
+                    filter_values,
                     timestamp_ms: now_ms(),
                 };
                 self.total_body_bytes += body.len() as u64;
@@ -176,7 +177,7 @@ mod tests {
             publisher,
             publishing_id: pid,
             body: Bytes::copy_from_slice(body),
-            properties: Bytes::new(),
+            properties: Bytes::new(), filter_values: HashMap::new(),
         })
     }
 

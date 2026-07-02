@@ -2,6 +2,7 @@
 //! 对位: osiris `#writer{}` / `#entry{}` records + rabbit_stream commands.
 
 use bytes::Bytes;
+use std::collections::HashMap;
 
 pub type Offset = u64;
 
@@ -19,6 +20,10 @@ pub struct StreamRecord {
     /// AMQP-encoded `BasicProperties` bytes (opaque to the SM; the host
     /// encodes/decodes).
     pub properties: Bytes,
+    /// Named filter values for SQL/Bloom property filtering. The publisher
+    /// attaches these at PUBLISH time (e.g., `{"region": "emea"}`); subscribers
+    /// filter by expression like `region = 'emea'`.
+    pub filter_values: HashMap<String, String>,
     /// Append time (ms since epoch); drives `max-age` retention.
     pub timestamp_ms: u64,
 }
@@ -46,6 +51,8 @@ pub enum StreamCommand {
         publishing_id: u64,
         body: Bytes,
         properties: Bytes,
+        /// Named filter values for property-based stream filtering.
+        filter_values: HashMap<String, String>,
     },
     /// Server-side offset tracking (rabbit_stream `STORE_OFFSET`).
     StoreOffset { name: String, stream: String, offset: Offset },

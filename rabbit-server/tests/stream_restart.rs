@@ -28,7 +28,7 @@ async fn stream_survives_broker_restart() {
             publisher: 1,
             publishing_id: 1,
             body: Bytes::from_static(b"hello"),
-            properties: Bytes::new(),
+            properties: Bytes::new(), filter_values: Default::default(),
         })
         .await
         .expect("Append");

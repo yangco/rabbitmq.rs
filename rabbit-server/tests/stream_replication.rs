@@ -77,7 +77,7 @@ async fn two_nodes_replicate_stream_append() {
             publisher: 1,
             publishing_id: 1,
             body: Bytes::from_static(b"hello"),
-            properties: Bytes::new(),
+            properties: Bytes::new(), filter_values: Default::default(),
         })
         .await
         .expect("Append");

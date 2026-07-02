@@ -281,6 +281,7 @@ async fn process(
                             publishing_id: *id,
                             body: Bytes::copy_from_slice(body),
                             properties: Bytes::new(),
+                            filter_values: std::collections::HashMap::new(),
                         }).await;
                     }
                     debug!(stream = %stream_name, count = messages.len(), "Published");
@@ -330,31 +331,51 @@ async fn process(
                         .map(|q| q.front() == Some(&sub.global_id))
                         .unwrap_or(false);
                     if !is_active {
-                        return vec![]; // not the active consumer — skip
+                        return vec![];
                     }
                 }
                 let stream = &sub.stream;
                 let offset = &mut sub.offset;
-                let filter = &sub.filter;
+                let filter_str = &sub.filter;
+                // Try parsing the filter as a SQL expression (property filtering);
+                // fall back to body-contains for non-SQL filters.
+                let sql_expr = filter_str
+                    .as_ref()
+                    .and_then(|f| rabbit_stream::filter::FilterExpr::parse(f));
                 if let Some(raft) = registry.read().await.get(stream).cloned() {
-                    // Scan a wider window than `credit` to account for filtered-out
-                    // records, then deliver only matches (up to `credit`).
                     let scan_max = (credit as usize) * 20 + 20;
                     let records = raft.store().read_from(*offset, scan_max).await;
+
+                    // Bloom pre-check: if the filter expression's conditions are
+                    // definitely absent from the entire batch, skip it.
+                    if let Some(ref expr) = sql_expr {
+                        let mut bloom = rabbit_stream::filter::BloomFilter::new();
+                        for rec in &records {
+                            for (k, v) in &rec.filter_values {
+                                bloom.insert(k, v);
+                            }
+                        }
+                        if !records.is_empty() && !bloom.might_contain_all(expr) {
+                            // Entire batch can be skipped.
+                            *offset = records.last().unwrap().offset + 1;
+                            return vec![];
+                        }
+                    }
+
                     let mut bodies = Vec::new();
                     let mut first_off = None;
                     for rec in &records {
-                        let matches = filter
-                            .as_ref()
-                            .map(|f| rec.body.windows(f.len()).any(|w| w == f.as_bytes()))
-                            .unwrap_or(true);
+                        let matches = match (&sql_expr, filter_str) {
+                            (Some(expr), _) => expr.matches(&rec.filter_values),
+                            (None, Some(f)) => rec.body.windows(f.len()).any(|w| w == f.as_bytes()),
+                            (None, None) => true,
+                        };
                         if matches {
                             if first_off.is_none() { first_off = Some(rec.offset); }
                             bodies.push(rec.body.to_vec());
                             if bodies.len() >= credit as usize { break; }
                         }
                     }
-                    // Advance cursor past ALL scanned records (matching or not).
                     if let Some(last) = records.last() {
                         *offset = last.offset + 1;
                     }

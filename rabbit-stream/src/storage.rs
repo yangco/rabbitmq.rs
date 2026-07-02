@@ -448,7 +448,7 @@ mod tests {
                     publisher: 1,
                     publishing_id: 1,
                     body: Bytes::from_static(b"x"),
-                    properties: Bytes::new(),
+                    properties: Bytes::new(), filter_values: Default::default(),
                 })),
             ])
             .await
