@@ -90,6 +90,26 @@ pub async fn recover_into(broker: &SharedBroker, data_dir: &DataDir) -> std::io:
         }
     }
     let n_queues = broker.read().unwrap().queue_actors.len();
-    info!(recovered_queues = n_queues, "recovery complete");
+
+    // Reopen streams from disk: scan <data>/stream/<name>/ dirs (created by
+    // StreamStore::open on first boot) and ensure each has a local StreamRaft.
+    // On restart the store reloads its log from store.json.
+    let (stream_root, registry) = {
+        let b = broker.read().unwrap();
+        let root = b.data_dir().map(|d| d.root.join("stream"));
+        (root, b.stream_registry.clone())
+    };
+    if let Some(root) = stream_root {
+        if let Ok(entries) = std::fs::read_dir(&root) {
+            for entry in entries.flatten() {
+                if let Some(name) = entry.file_name().to_str() {
+                    crate::stream::ensure_stream(name, broker, &registry).await;
+                }
+            }
+        }
+    }
+
+    let n_streams = registry.read().await.len();
+    info!(recovered_queues = n_queues, recovered_streams = n_streams, "recovery complete");
     Ok(())
 }

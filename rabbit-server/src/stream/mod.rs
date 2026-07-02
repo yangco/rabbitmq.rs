@@ -127,7 +127,7 @@ async fn handle_connection(
 
 /// Ensure a stream raft group exists in the registry (CREATE_STREAM or
 /// reconciliation). Mirrors the quorum seed/join-by-min-voter pattern.
-pub(crate) async fn ensure_stream(name: &str, broker: &SharedBroker, registry: &StreamRegistry) {
+pub async fn ensure_stream(name: &str, broker: &SharedBroker, registry: &StreamRegistry) {
     if registry.read().await.contains_key(name) {
         return;
     }
