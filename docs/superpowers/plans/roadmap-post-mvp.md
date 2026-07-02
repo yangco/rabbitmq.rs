@@ -3,6 +3,10 @@
 > 将 rabbitmq.rs 从 MVP 推进到与 RabbitMQ 功能对等（除 MQTT/STOMP/Stream/AMQP 1.0 等协议插件外）。
 > 日期：2026-06-29。前置：P0–P5 MVP + 加固已完成，90 测试 + pika 全通。
 
+## 已完成（2026-07）
+
+- **Quorum Queue 多节点 + 经典队列移除**：quorum 成为唯一队列类型（经典/镜像队列 + SegmentStore crate 删除，6→5 crate）。具备 Raft 复制、bincode 统一传输、leader 自动转发、3 节点 kill-leader 故障转移、声明复制、单/多节点重启恢复（quorum SM + metadata raft 均落盘）、严格优先级 + 按 priority 统计 + 优先级感知过期、basic.get、DLX/TTL/delivery_limit。`x-queue-type=classic` 降级（warn），`exclusive` 声明拒绝（406）。
+
 ## 依赖关系与排序
 
 ```

@@ -1,3 +1,5 @@
+> **注（2026-07）：** 本 MVP 设计以经典队列为基准；经典队列（含 SegmentStore）现已移除，Quorum Queue 为唯一队列类型。多节点 quorum 设计见 `2026-06-30-quorum-queue-priority-design.md`。本文保留作历史记录。
+
 # rabbitmq.rs 核心代理 MVP 设计
 
 - 日期：2026-06-24

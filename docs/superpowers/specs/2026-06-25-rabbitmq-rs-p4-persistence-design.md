@@ -1,3 +1,5 @@
+> **已废弃（SUPERSEDED 2026-07）：** 本文档描述的经典队列 SegmentStore 持久化已随经典队列一并移除。Quorum Queue 现为唯一队列类型，持久化由 raft 日志 + 磁盘 SM 承担（`<data>/quorum/<name>/store.json`、`<data>/cluster/`）。本文保留作历史记录。
+
 # rabbitmq.rs P4 设计：持久化 + 重启恢复 + 队列生命周期
 
 - 日期：2026-06-25

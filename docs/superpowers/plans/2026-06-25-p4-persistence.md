@@ -1,3 +1,5 @@
+> **SUPERSEDED 2026-07:** This plan built the `rabbit-queue-classic` SegmentStore, which has been removed. Quorum is now the only queue type. Kept as a historical record.
+
 # P4 Implementation Plan: Persistence + Recovery + Queue Lifecycle
 
 > **For agentic workers:** REQUIRED SUB-SKILL: superpowers:subagent-driven-development or superpowers:executing-plans. Steps use `- [ ]` for tracking. Tasks are tightly coupled (shared `MessageStore`/`Queue`/`Broker`/`Channel` state); per the SDD decision tree, execute inline with TDD + a final whole-branch review.

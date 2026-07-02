@@ -1,6 +1,8 @@
 # rabbitmq.rs 移植计划
 
-将 RabbitMQ（Erlang）核心代理移植为 Rust，目标为 **AMQP 0-9-1 单节点核心代理 MVP**，做到与现有客户端（pika/Java 等）线协议级兼容。
+将 RabbitMQ（Erlang）核心代理移植为 Rust，目标为 **AMQP 0-9-1 核心代理**，做到与现有客户端（pika/Java 等）线协议级兼容。
+
+> **状态（2026-07）：** MVP + 多节点 quorum 完成。**经典队列（含 SegmentStore）已彻底移除，Quorum Queue 是唯一的队列类型**（Raft 复制、磁盘持久化、严格优先级、leader 自动转发、kill-leader 故障转移、单/多节点重启恢复）。workspace 由 6 crate 缩为 5 crate。下方 P0–P5 历史规划保留作记录；持久化方案现为 quorum raft（方案 A 的 SegmentStore 已废弃）。
 
 - 源码：`rabbitmq-server/deps/`（Erlang，核心 `deps/rabbit` 约 225 模块 / 10.2 万行）
 - 设计 spec：`docs/superpowers/specs/2026-06-24-rabbitmq-rs-mvp-design.md`

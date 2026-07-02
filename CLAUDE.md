@@ -6,13 +6,13 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 A Rust port of RabbitMQ's AMQP 0-9-1 broker core (`rabbitmq-server/deps/rabbit` in Erlang). The reference Erlang source is under `rabbitmq-server/` (read-only, git-ignored from this repo). Every Rust module that ports an Erlang module has a `// 对位: <Erlang module>` citation comment. Comments and identifiers are in English.
 
-**Status:** MVP complete (P0–P5 + hardening). Single-node, in-memory + durable persistence, four exchange types, publisher confirms, per-consumer prefetch, restart recovery. Real pika clients interoperate.
+**Status:** MVP + multi-node quorum. Quorum queue is the only queue type (classic/mirrored queues removed) — Raft-replicated, disk-backed, with strict priority, leader auto-forwarding, kill-leader failover, and single- + multi-node restart recovery. Four exchange types, publisher confirms, per-consumer prefetch, basic.get. Real pika clients interoperate.
 
 ## Build / Test / Run
 
 ```bash
-cargo build --workspace              # build all 6 crates
-cargo test --workspace               # run all 90 tests
+cargo build --workspace              # build all 5 crates
+cargo test --workspace               # run all tests
 cargo test -p rabbit-server --test messaging    # run one integration test file
 cargo test -p amqp-codec -- --exact  # run a single crate's tests
 cargo run -p rabbit-server           # start broker on 0.0.0.0:5672
@@ -36,7 +36,7 @@ cargo run -p amqp-codec-gen    # reads rabbitmq-server/deps/rabbitmq_codegen/amq
 
 ## Architecture
 
-**6-crate workspace** (resolver 2, edition 2021, Rust ≥1.80). Dependencies flow top-down: `rabbitmq-common` ← `amqp-codec` ← `rabbit-core` ← `rabbit-queue-classic`; `rabbit-server` depends on all of them.
+**5-crate workspace** (resolver 2, edition 2021, Rust ≥1.80). Dependencies flow top-down: `rabbitmq-common` ← `amqp-codec` ← `rabbit-core`; `rabbit-quorum-queue` (Raft SM) and `rabbit-cluster` (metadata Raft) sit alongside; `rabbit-server` depends on all of them. **Quorum is the only queue type** — classic/mirrored queues were removed (the `rabbit-queue-classic` SegmentStore crate is gone).
 
 | Crate | Role | Key files |
 |---|---|---|
@@ -44,8 +44,9 @@ cargo run -p amqp-codec-gen    # reads rabbitmq-server/deps/rabbitmq_codegen/amq
 | `amqp-codec` | AMQP 0-9-1 frame + method codec (codegen-driven from RabbitMQ's JSON spec) | `src/{domain,error,frame,generated}.rs` |
 | `amqp-codec-gen` | Build tool: reads `amqp-rabbitmq-0.9.1.json` → emits `amqp-codec/src/generated.rs` (66 methods, content-header properties, bit-packed arg encode/decode) | `src/main.rs` |
 | `rabbit-core` | Pure routing: `Metadata` (exchanges/queues/bindings), `route()` / `route_with_headers()` for direct/fanout/topic/headers | `src/metadata.rs` |
-| `rabbit-queue-classic` | Durable queue storage: `SegmentStore` (segmented `.msg` + `.idx`, whole-segment GC, recovery), `BackingQueue` trait | `src/lib.rs` |
-| `rabbit-server` | The broker binary + lib: supervision tree, TCP listener, connection/channel/queue actors, persistence wiring, startup recovery | `src/{broker,channel,queue,node_sup,recovery,storage,content}.rs`, `src/connection/{mod,auth,reader,writer,heartbeat}.rs` |
+| `rabbit-quorum-queue` | Quorum queue Raft state machine: `QuorumStateMachine` (priority buckets, delivery, TTL/DLX, basic.get), `QuorumStore` (disk-backed openraft log+SM storage) | `src/{types,priority,state,storage,raft_node}.rs` |
+| `rabbit-cluster` | Metadata Raft (membership + replicated queue/exchange/binding declarations), `MemStore` (disk-backed), `ClusterTransport` (bincode TCP) | `src/{lib,network}.rs` |
+| `rabbit-server` | The broker binary + lib: supervision tree, TCP listener, connection/channel actors, the `QuorumQueue` actor, unified node-RPC transport, startup recovery | `src/{broker,channel,queue,node_sup,recovery,storage,content,node_rpc,management}.rs`, `src/quorum/{mod,actor}.rs`, `src/connection/{mod,auth,reader,writer,heartbeat}.rs` |
 
 ### Actor topology (ractor + tokio)
 
@@ -71,17 +72,19 @@ The AMQP 0-9-1 property-flags word maps property index `i` → bit `(15 - i)` wi
 ### Key invariants
 
 - `delivery_tag` is per-channel (1-based); `MsgId` is per-queue (1-based). They are decoupled. `Channel.unacked[delivery_tag] = (queue_actor, msg_id)` routes acks back.
-- Publisher confirms: `publish_seq` is per-channel (1-based, separate from `delivery_tag`). Queue replies `Confirmed(seq)` after append; channel decrements `unconfirmed[seq]` → `basic.ack` when zero.
-- Durable persistence: only `delivery_mode == Some(2)` messages to durable queues are written to `SegmentStore`. Transient and non-durable stay in memory.
-- `SegmentStore` opens/closes files per-op (no held handles between operations) — safe for multi-broker-instance tests.
+- Publisher confirms: `publish_seq` is per-channel (1-based, separate from `delivery_tag`). The QuorumQueue actor replies `Confirmed(seq)` after the raft `Enqueue` commits; channel decrements `unconfirmed[seq]` → `basic.ack` when zero.
+- **Quorum is the only queue type.** Every queue is raft-replicated + disk-backed (`<data>/quorum/<name>/store.json`); the `durable` flag and `delivery_mode` are accepted but every message survives restart (no transient/classic distinction). `x-queue-type=classic` is accepted but downgraded (warn); `exclusive` declares are rejected (406).
+- Leader routing: a write landing on a non-leader node auto-forwards to `current_leader` via the unified node-RPC transport (`NodeRpc::QuorumCmd`). `submit_with_forward` waits out the post-bootstrap election window.
+- The metadata raft (`<data>/cluster/`) is also disk-backed; on reopen its SM rebuilds by replaying the log. Queue declarations replicate so every node spawns a local replica via reconciliation.
 
 ### Testing
 
-- **Unit tests**: inline `#[cfg(test)] mod tests` per module (routing, content assembly, auth, tune negotiation, heartbeat, SegmentStore, MetaWal).
+- **Unit tests**: inline `#[cfg(test)] mod tests` per module (routing, content assembly, auth, tune negotiation, heartbeat, MetaWal, quorum SM/storage/priority).
 - **Integration tests** (`rabbit-server/tests/`): deterministic Rust AMQP clients that drive the real broker via `serve_listener` + temp data dirs. No external deps.
   - `handshake.rs`: connection + channel lifecycle.
-  - `messaging.rs`: all 4 exchange types + publish/consume/get/ack/nack/prefetch/confirms/delete/purge.
-  - `persistence.rs`: restart recovery + GC + exclusive/auto_delete teardown + torn-WAL tolerance.
+  - `messaging.rs`: all 4 exchange types + publish/consume/get/ack/nack/prefetch/confirms/delete/purge/ttl/dlx/tx (all on quorum queues).
+  - `persistence.rs`: restart recovery + auto_delete teardown + torn-WAL tolerance.
+  - `quorum_*.rs`: quorum-specific — priority/requeue/TTL, leader forwarding, raft replication, 3-node kill-leader failover, stats, restart, basic.get.
 - **pika smoke tests** (`.py`): real-client wire-compat verification, run manually.
 
 ### Design docs & plans

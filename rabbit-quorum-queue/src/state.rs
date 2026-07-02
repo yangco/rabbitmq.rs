@@ -96,7 +96,14 @@ impl QuorumStateMachine {
             QuorumCommand::Settle { consumer, msg_ids } => {
                 if let Some(co) = self.checked_out.get_mut(&consumer) {
                     for id in &msg_ids {
-                        co.remove(id);
+                        if co.remove(id).is_some() {
+                            // Credit-based flow: settling a message credits the
+                            // consumer back one (对位 rabbit_fifo #credit), so it can
+                            // receive more after ack. Without this the consumer
+                            // stalls once `credit` deliveries are outstanding.
+                            let cs = self.consumers.entry(consumer).or_default();
+                            cs.credit = cs.credit.saturating_add(1);
+                        }
                     }
                 }
                 ApplyOutcome::Ok
