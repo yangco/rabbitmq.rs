@@ -59,9 +59,9 @@ pub async fn serve_stream(
 
 /// Per-connection state: subscriber cursors + publisher mapping.
 struct ConnState {
-    /// sub_id to (stream_name, next_offset cursor).
-    subscribers: HashMap<u8, (String, u64)>,
-    /// publisher_id to stream_name.
+    /// sub_id → (stream_name, next_offset cursor, optional body-contains filter).
+    subscribers: HashMap<u8, (String, u64, Option<String>)>,
+    /// publisher_id → stream_name.
     publishers: HashMap<u8, String>,
 }
 
@@ -261,12 +261,13 @@ async fn process(
             } else { vec![] }
         }
         cmd::SUBSCRIBE => {
-            let (sub_id, stream, _off_type, _off) = command::decode_subscribe(payload);
+            let (sub_id, stream, _off_type, _off, _credit, props) = command::decode_subscribe(payload);
+            let filter = props.iter().find(|(k, _)| k == "filter").map(|(_, v)| v.clone());
             // MVP: start from first_offset (the retention window start).
             let start = if let Some(raft) = registry.read().await.get(&stream).cloned() {
                 raft.store().first_offset().await
             } else { 0 };
-            state.subscribers.insert(sub_id, (stream, start));
+            state.subscribers.insert(sub_id, (stream, start, filter));
             vec![Frame::response(cmd::SUBSCRIBE, command::encode_simple_response(corr, code::OK))]
         }
         cmd::UNSUBSCRIBE => {
@@ -276,15 +277,32 @@ async fn process(
         }
         cmd::CREDIT => {
             let (sub_id, credit) = command::decode_credit(payload);
-            if let Some((stream, offset)) = state.subscribers.get_mut(&sub_id) {
+            if let Some((stream, offset, filter)) = state.subscribers.get_mut(&sub_id) {
                 if let Some(raft) = registry.read().await.get(stream).cloned() {
-                    let records = raft.store().read_from(*offset, credit as usize).await;
-                    if !records.is_empty() {
-                        let bodies: Vec<Vec<u8>> = records.iter().map(|r| r.body.to_vec()).collect();
-                        let deliver_offset = *offset;
-                        *offset = records.last().unwrap().offset + 1;
+                    // Scan a wider window than `credit` to account for filtered-out
+                    // records, then deliver only matches (up to `credit`).
+                    let scan_max = (credit as usize) * 20 + 20;
+                    let records = raft.store().read_from(*offset, scan_max).await;
+                    let mut bodies = Vec::new();
+                    let mut first_off = None;
+                    for rec in &records {
+                        let matches = filter
+                            .as_ref()
+                            .map(|f| rec.body.windows(f.len()).any(|w| w == f.as_bytes()))
+                            .unwrap_or(true);
+                        if matches {
+                            if first_off.is_none() { first_off = Some(rec.offset); }
+                            bodies.push(rec.body.to_vec());
+                            if bodies.len() >= credit as usize { break; }
+                        }
+                    }
+                    // Advance cursor past ALL scanned records (matching or not).
+                    if let Some(last) = records.last() {
+                        *offset = last.offset + 1;
+                    }
+                    if !bodies.is_empty() {
                         return vec![Frame::notification(cmd::DELIVER,
-                            command::encode_deliver(sub_id, deliver_offset, &bodies))];
+                            command::encode_deliver(sub_id, first_off.unwrap(), &bodies))];
                     }
                 }
             }

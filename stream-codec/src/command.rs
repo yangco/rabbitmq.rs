@@ -275,18 +275,12 @@ pub fn decode_publish(payload: &[u8]) -> (u8, Vec<(u64, Vec<u8>)>) {
 /// Decode Subscribe (post-corr): subscription_id:u8, stream:string,
 /// offset_spec (offset_type:u16 [+ offset:u64]), credit:u16, properties.
 /// Returns (subscription_id, stream, offset_type, offset).
-pub fn decode_subscribe(payload: &[u8]) -> (u8, String, u16, u64) {
+pub fn decode_subscribe(payload: &[u8]) -> (u8, String, u16, u64, u16, Vec<(String, String)>) {
     let mut pos = 0;
     let subscription_id = payload.get(pos).copied().unwrap_or(0);
     pos += 1;
     let stream = read_string(payload, &mut pos);
-    let offset_type = if pos + 2 <= payload.len() {
-        let v = u16::from_be_bytes([payload[pos], payload[pos + 1]]);
-        pos += 2;
-        v
-    } else {
-        0
-    };
+    let offset_type = read_u16(payload, &mut pos);
     // offset_type == 4 (OFFSET) carries a u64 value; 5 (TIMESTAMP) an i64.
     const OFFSET_TYPE_OFFSET: u16 = 4;
     const OFFSET_TYPE_TIMESTAMP: u16 = 5;
@@ -295,7 +289,17 @@ pub fn decode_subscribe(payload: &[u8]) -> (u8, String, u16, u64) {
     } else {
         0
     };
-    (subscription_id, stream, offset_type, offset)
+    // credit (u16) + properties map (count:u32 + string pairs).
+    let credit = read_u16(payload, &mut pos);
+    let count = read_u32(payload, &mut pos) as usize;
+    let properties: Vec<(String, String)> = (0..count)
+        .map(|_| {
+            let k = read_string(payload, &mut pos);
+            let v = read_string(payload, &mut pos);
+            (k, v)
+        })
+        .collect();
+    (subscription_id, stream, offset_type, offset, credit, properties)
 }
 
 /// Decode Credit (no corr): subscription_id:u8, credit:u16.
@@ -347,6 +351,15 @@ fn write_property_list(buf: &mut Vec<u8>, props: &[(String, String)]) {
         write_string(buf, k);
         write_string(buf, v);
     }
+}
+
+fn read_u16(buf: &[u8], pos: &mut usize) -> u16 {
+    if *pos + 2 > buf.len() {
+        return 0;
+    }
+    let v = u16::from_be_bytes([buf[*pos], buf[*pos + 1]]);
+    *pos += 2;
+    v
 }
 
 fn read_u32(buf: &[u8], pos: &mut usize) -> u32 {
@@ -464,9 +477,10 @@ mod tests {
         payload.extend_from_slice(&1u16.to_be_bytes()); // FIRST
         payload.extend_from_slice(&10u16.to_be_bytes()); // credit
         payload.extend_from_slice(&0u32.to_be_bytes()); // props count
-        let (sub_id, stream, off_type, _off) = decode_subscribe(&payload);
+        let (sub_id, stream, off_type, _off, credit, _props) = decode_subscribe(&payload);
         assert_eq!(sub_id, 7);
         assert_eq!(stream, "s1");
         assert_eq!(off_type, 1);
+        assert_eq!(credit, 10);
     }
 }
