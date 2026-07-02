@@ -246,6 +246,26 @@ impl Broker {
         Ok(())
     }
 
+    /// Reconcile `stream_registry` with the replicated metadata: for every
+    /// stream declared via the metadata raft that has no local raft handle,
+    /// spawn one (mirror of `reconcile_quorum_queues`). Called by the stream
+    /// reconciliation task.
+    pub async fn reconcile_streams(shared: &SharedBroker) {
+        let (store, registry) = {
+            let b = shared.read().unwrap();
+            (b.meta_store.clone(), b.stream_registry.clone())
+        };
+        let Some(store) = store else { return; };
+        let streams = store.get_streams().await;
+        let to_ensure: Vec<String> = {
+            let reg = registry.read().await;
+            streams.keys().filter(|name| !reg.contains_key(*name)).cloned().collect()
+        };
+        for name in to_ensure {
+            crate::stream::ensure_stream(&name, shared, &registry).await;
+        }
+    }
+
     /// In-memory-only queue removal (recovery replay of DeleteQueue). Stops the
     /// actor and drops metadata + the on-disk dir if present.
     pub fn remove_queue(&mut self, name: &str) {

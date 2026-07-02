@@ -97,6 +97,21 @@ impl Actor for NodeSup {
             });
         }
 
+        // Stream reconciliation loop: mirror of the quorum loop — spawn a local
+        // stream raft for any stream declared via the metadata raft but not yet
+        // in the stream registry.
+        if args.meta_store.is_some() {
+            let broker_clone = broker.clone();
+            tokio::spawn(async move {
+                let mut ticker = tokio::time::interval(Duration::from_millis(250));
+                ticker.tick().await;
+                loop {
+                    ticker.tick().await;
+                    crate::broker::Broker::reconcile_streams(&broker_clone).await;
+                }
+            });
+        }
+
         // Load unified config.
         let config = crate::config::Config::load();
 
