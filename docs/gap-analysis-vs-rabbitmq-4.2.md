@@ -25,7 +25,7 @@
 |---|---|---|
 | Classic（含镜像 CMQ） | ✅ 已移除 | 符合 4.0+ 方向。`x-queue-type=classic` 降级（warn），`exclusive` 声明拒绝（406）。`rabbit-queue-classic` crate 已删 |
 | Quorum Queue | ✅ | raft 复制（openraft）、磁盘持久（`QuorumStore::open` → `<data>/quorum/<name>/store.json`）、严格优先级（bitmap O(1) 取最高）、按优先级统计（`priority_lengths`）、优先级保序重投递（requeue 到原优先级尾）、跨优先级过期扫描、delivery_limit、basic.get（`CheckoutOne`）。`rabbit-quorum-queue/` + `rabbit-server/src/quorum/` |
-| Stream 队列类型 | ❌ | **有 Streams 协议，无 Stream 队列类型**（追加日志 + 回放 + 长期保留，独立于协议） |
+| Stream 队列类型 | 🟡 | 追加日志 raft SM（`rabbit-stream` crate）+ 跨连接共享（进程级 `StreamRegistry`）+ 磁盘持久 + metadata raft `DeclareStream` 复制 + coordinator 和解循环。**缺：**过滤（SQL/Bloom）、单活消费者、死信流、单节点重启恢复、客户端 codec 编码器（e2e 协议测试） |
 
 ## 3. 路由与消息处理
 
