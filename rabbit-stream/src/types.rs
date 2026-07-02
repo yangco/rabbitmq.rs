@@ -31,6 +31,9 @@ pub struct StreamConfig {
     pub max_length_bytes: Option<u64>,
     /// `x-max-age` (ms): trim head records older than this (Expire tick).
     pub max_age_ms: Option<u64>,
+    /// Dead-letter stream: when set, retention-trimmed records are routed here
+    /// instead of being discarded.
+    pub dlx_stream: Option<String>,
 }
 
 /// Raft command payload. 对位 osiris writer commands.
@@ -51,6 +54,9 @@ pub enum StreamCommand {
     QueryOffset { name: String, stream: String },
     /// Retention tick: trim head records older than `max-age`.
     Expire,
+    /// Drain retention-trimmed records (for dead-letter routing). Returns the
+    /// trimmed records; the host publishes them to the configured DL stream.
+    DrainTrimmed,
     /// Seed / update the persisted config (first boot only via the host).
     UpdateConfig { config: StreamConfig },
 }
@@ -68,6 +74,9 @@ pub enum ApplyOutcome {
     Offset { offset: Offset },
     /// Generic ok (Expire / UpdateConfig).
     Ok,
+    /// `DrainTrimmed`: records trimmed by retention that the host must route
+    /// to the dead-letter stream (empty when nothing was trimmed).
+    Trimmed(Vec<StreamRecord>),
     /// Read-only stats (host / management).
     Stats { len: usize, first_offset: Offset, next_offset: Offset },
 }

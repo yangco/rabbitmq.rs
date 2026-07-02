@@ -23,6 +23,9 @@ pub struct StreamStateMachine {
     pub first_offset: Offset,
     /// Running sum of `log[].body.len()`; drives `max-length-bytes` trimming.
     pub total_body_bytes: u64,
+    /// Records trimmed by retention that the host must route to the DL stream.
+    /// Drained via the `DrainTrimmed` command.
+    pub trimmed: Vec<StreamRecord>,
     /// Whether an `UpdateConfig` has ever been applied (host seeds config only
     /// on first boot). Persisted with the SM.
     pub configured: bool,
@@ -37,6 +40,7 @@ impl StreamStateMachine {
             offsets: HashMap::new(),
             first_offset: FIRST_OFFSET,
             total_body_bytes: 0,
+            trimmed: Vec::new(),
             configured: false,
         }
     }
@@ -83,6 +87,10 @@ impl StreamStateMachine {
             StreamCommand::Expire => {
                 self.expire_at(now_ms());
                 ApplyOutcome::Ok
+            }
+            StreamCommand::DrainTrimmed => {
+                let drained = std::mem::take(&mut self.trimmed);
+                ApplyOutcome::Trimmed(drained)
             }
         }
     }
@@ -134,12 +142,16 @@ impl StreamStateMachine {
     }
 
     /// Drop the head record (advance `first_offset`, update accounting + dedup).
+    /// When a DL stream is configured, the record is buffered in `trimmed` for
+    /// the host to dead-letter-route instead of being discarded.
     fn drop_head(&mut self) {
-        // Callers guard against an empty log.
         let removed = self.log.remove(0);
         self.total_body_bytes = self.total_body_bytes.saturating_sub(removed.body.len() as u64);
         self.seen.remove(&(removed.publisher, removed.publishing_id));
         self.first_offset += 1;
+        if self.config.dlx_stream.is_some() {
+            self.trimmed.push(removed);
+        }
     }
 }
 
@@ -156,7 +168,7 @@ mod tests {
     use bytes::Bytes;
 
     fn cfg() -> StreamConfig {
-        StreamConfig { max_length_bytes: None, max_age_ms: None }
+        StreamConfig::default()
     }
 
     fn append(sm: &mut StreamStateMachine, publisher: u64, pid: u64, body: &[u8]) -> ApplyOutcome {
@@ -193,7 +205,7 @@ mod tests {
 
     #[test]
     fn max_length_bytes_trims_head_and_advances_first_offset() {
-        let config = StreamConfig { max_length_bytes: Some(5), max_age_ms: None };
+        let config = StreamConfig { max_length_bytes: Some(5), max_age_ms: None, ..Default::default() };
         let mut sm = StreamStateMachine::new(config);
         // Each body 3 bytes; cap 5 → after 2nd append (6 bytes) the head drops.
         append(&mut sm, 1, 1, b"aaa"); // 3 bytes
@@ -208,7 +220,7 @@ mod tests {
 
     #[test]
     fn max_age_expires_head() {
-        let config = StreamConfig { max_length_bytes: None, max_age_ms: Some(1000) };
+        let config = StreamConfig { max_length_bytes: None, max_age_ms: Some(1000), ..Default::default() };
         let mut sm = StreamStateMachine::new(config);
         append(&mut sm, 1, 1, b"a");
         append(&mut sm, 1, 2, b"b");
@@ -224,7 +236,7 @@ mod tests {
     fn trimmed_record_can_be_reappended() {
         // When retention trims a record, its dedup entry is pruned, so the same
         // (publisher, publishing_id) re-appends at a new offset.
-        let config = StreamConfig { max_length_bytes: Some(2), max_age_ms: None };
+        let config = StreamConfig { max_length_bytes: Some(2), max_age_ms: None, ..Default::default() };
         let mut sm = StreamStateMachine::new(config);
         append(&mut sm, 1, 1, b"aa"); // 2 bytes, at cap
         append(&mut sm, 1, 2, b"bb"); // 4 bytes > 2 → trim pid=1
@@ -263,5 +275,32 @@ mod tests {
         assert_eq!(batch[1].offset, 4);
         // Past the tail → empty.
         assert!(sm.read_from(10, 5).is_empty());
+    }
+
+    #[test]
+    fn dlx_stream_buffers_trimmed_records() {
+        // Configure a stream with max-length-bytes + a DL stream. Trimmed
+        // records should be buffered for dead-letter routing instead of dropped.
+        let config = StreamConfig {
+            max_length_bytes: Some(2),
+            max_age_ms: None,
+            dlx_stream: Some("dl".into()),
+        };
+        let mut sm = StreamStateMachine::new(config);
+        // 2 bytes each; cap=2 → after 2nd append (4 bytes), the head drops.
+        append(&mut sm, 1, 1, b"aa"); // 2 bytes at cap
+        append(&mut sm, 1, 2, b"bb"); // 4 > 2 → trim "aa"
+        // Drain the trimmed buffer.
+        match sm.apply(StreamCommand::DrainTrimmed) {
+            ApplyOutcome::Trimmed(recs) => {
+                assert_eq!(recs.len(), 1, "trimmed record buffered for DLX");
+                assert_eq!(recs[0].body.as_ref(), b"aa");
+                assert_eq!(recs[0].publisher, 1);
+                assert_eq!(recs[0].publishing_id, 1);
+            }
+            other => panic!("expected Trimmed, got {other:?}"),
+        }
+        // Second drain is empty.
+        assert!(matches!(sm.apply(StreamCommand::DrainTrimmed), ApplyOutcome::Trimmed(v) if v.is_empty()));
     }
 }
