@@ -112,7 +112,12 @@ async fn handle_connection(
         while let Some((frame, consumed)) = Frame::decode(&accumulated) {
             accumulated.drain(..consumed);
 
-            let (corr_id, post_corr_payload) = if frame.response {
+            // Notification commands (PUBLISH, CREDIT, STORE_OFFSET, TUNE,
+            // HEARTBEAT) carry NO correlation_id — don't extract one from them.
+            const NO_CORR: &[u16] = &[
+                cmd::PUBLISH, cmd::CREDIT, cmd::STORE_OFFSET, cmd::TUNE, cmd::HEARTBEAT,
+            ];
+            let (corr_id, post_corr_payload) = if frame.response || NO_CORR.contains(&frame.command_id) {
                 (0u32, frame.payload.as_slice())
             } else {
                 match command::read_correlation_id(&frame.payload) {

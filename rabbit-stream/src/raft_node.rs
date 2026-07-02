@@ -166,10 +166,23 @@ impl StreamRaft {
     }
 
     /// Submit a command through the raft log; returns the SM's `ApplyOutcome`.
+    /// Waits for the local raft to become leader first (covers the
+    /// post-bootstrap election window on a freshly-declared stream).
     pub async fn submit(
         &self,
         cmd: StreamCommand,
     ) -> Result<ApplyOutcome, Box<dyn std::error::Error + Send + Sync>> {
+        use openraft::ServerState;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            if self.raft.metrics().borrow().state == ServerState::Leader {
+                break;
+            }
+            if std::time::Instant::now() > deadline {
+                return Err("no leader elected within 5s".into());
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
         let resp = self
             .raft
             .client_write(cmd)

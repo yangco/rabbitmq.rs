@@ -345,12 +345,173 @@ fn write_string(buf: &mut Vec<u8>, s: &str) {
     buf.extend_from_slice(s.as_bytes());
 }
 
+fn write_u16(buf: &mut Vec<u8>, v: u16) { buf.extend_from_slice(&v.to_be_bytes()); }
+fn write_u32(buf: &mut Vec<u8>, v: u32) { buf.extend_from_slice(&v.to_be_bytes()); }
+fn write_u64(buf: &mut Vec<u8>, v: u64) { buf.extend_from_slice(&v.to_be_bytes()); }
+
 fn write_property_list(buf: &mut Vec<u8>, props: &[(String, String)]) {
     buf.extend_from_slice(&(props.len() as u32).to_be_bytes());
     for (k, v) in props {
         write_string(buf, k);
         write_string(buf, v);
     }
+}
+
+// ---- Client-side request encoders ----
+// These build the PAYLOAD (corr_id + command-specific fields) for each request.
+// The caller wraps the payload in a Frame::request / Frame::notification.
+
+pub fn encode_peer_properties_request(corr: u32) -> Vec<u8> {
+    let mut buf = Vec::new();
+    write_u32(&mut buf, corr);
+    write_property_list(&mut buf, &[]);
+    buf
+}
+
+pub fn encode_sasl_authenticate_request(corr: u32, mechanism: &str, response: &[u8]) -> Vec<u8> {
+    let mut buf = Vec::new();
+    write_u32(&mut buf, corr);
+    write_string(&mut buf, mechanism);
+    write_u32(&mut buf, response.len() as u32);
+    buf.extend_from_slice(response);
+    buf
+}
+
+pub fn encode_open_request(corr: u32, vhost: &str) -> Vec<u8> {
+    let mut buf = Vec::new();
+    write_u32(&mut buf, corr);
+    write_string(&mut buf, vhost);
+    buf
+}
+
+pub fn encode_create_stream_request(corr: u32, stream: &str) -> Vec<u8> {
+    let mut buf = Vec::new();
+    write_u32(&mut buf, corr);
+    write_string(&mut buf, stream);
+    write_property_list(&mut buf, &[]); // args (empty for MVP)
+    buf
+}
+
+pub fn encode_declare_publisher_request(corr: u32, publisher_id: u8, stream: &str) -> Vec<u8> {
+    let mut buf = Vec::new();
+    write_u32(&mut buf, corr);
+    buf.push(publisher_id);
+    write_string(&mut buf, ""); // publisher reference (empty = new)
+    write_string(&mut buf, stream);
+    buf
+}
+
+/// Publish: notification (no corr). publisher_id:u8 + messages.
+pub fn encode_publish_request(publisher_id: u8, messages: &[(u64, Vec<u8>)]) -> Vec<u8> {
+    let mut buf = Vec::new();
+    buf.push(publisher_id);
+    write_u32(&mut buf, messages.len() as u32);
+    for (pid, body) in messages {
+        write_u64(&mut buf, *pid);
+        write_u32(&mut buf, body.len() as u32);
+        buf.extend_from_slice(body);
+    }
+    buf
+}
+
+pub fn encode_subscribe_request(
+    corr: u32, sub_id: u8, stream: &str, offset_type: u16, credit: u16,
+    properties: &[(String, String)],
+) -> Vec<u8> {
+    let mut buf = Vec::new();
+    write_u32(&mut buf, corr);
+    buf.push(sub_id);
+    write_string(&mut buf, stream);
+    write_u16(&mut buf, offset_type);
+    write_u16(&mut buf, credit);
+    write_property_list(&mut buf, properties);
+    buf
+}
+
+/// Credit: notification (no corr). subscription_id:u8 + credit:u16.
+pub fn encode_credit_notification(sub_id: u8, credit: u16) -> Vec<u8> {
+    let mut buf = Vec::new();
+    buf.push(sub_id);
+    write_u16(&mut buf, credit);
+    buf
+}
+
+/// StoreOffset: notification (no corr).
+pub fn encode_store_offset_notification(reference: &str, stream: &str, offset: u64) -> Vec<u8> {
+    let mut buf = Vec::new();
+    write_string(&mut buf, reference);
+    write_string(&mut buf, stream);
+    write_u64(&mut buf, offset);
+    buf
+}
+
+pub fn encode_query_offset_request(corr: u32, reference: &str, stream: &str) -> Vec<u8> {
+    let mut buf = Vec::new();
+    write_u32(&mut buf, corr);
+    write_string(&mut buf, reference);
+    write_string(&mut buf, stream);
+    buf
+}
+
+/// Decode the Tune notification (frame_max:u32 + heartbeat:u32, both i32 on wire).
+pub fn decode_tune_notification(payload: &[u8]) -> (u32, u16) {
+    if payload.len() >= 8 {
+        (
+            u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]),
+            u32::from_be_bytes([payload[4], payload[5], payload[6], payload[7]]) as u16,
+        )
+    } else {
+        (1048576, 60)
+    }
+}
+
+/// Extract the response code from a simple-response payload (after corr).
+pub fn decode_response_code(payload: &[u8]) -> u16 {
+    // payload = corr:u32 + code:u16
+    if payload.len() >= 6 {
+        u16::from_be_bytes([payload[4], payload[5]])
+    } else {
+        0
+    }
+}
+
+/// Extract the offset from a QueryOffset response payload (after corr).
+pub fn decode_query_offset_result(payload: &[u8]) -> u64 {
+    // payload = corr:u32 + code:u16 + offset:u64
+    if payload.len() >= 14 {
+        u64::from_be_bytes([
+            payload[6], payload[7], payload[8], payload[9],
+            payload[10], payload[11], payload[12], payload[13],
+        ])
+    } else {
+        0
+    }
+}
+
+/// Decode a Deliver notification: (subscription_id, offset, message_count, bodies).
+pub fn decode_deliver_notification(payload: &[u8]) -> (u8, u64, Vec<Vec<u8>>) {
+    if payload.len() < 17 {
+        return (0, 0, Vec::new());
+    }
+    let sub_id = payload[0];
+    let offset = u64::from_be_bytes([
+        payload[1], payload[2], payload[3], payload[4],
+        payload[5], payload[6], payload[7], payload[8],
+    ]);
+    let msg_count = u32::from_be_bytes([payload[9], payload[10], payload[11], payload[12]]) as usize;
+    let mut pos = 13;
+    let mut bodies = Vec::new();
+    for _ in 0..msg_count {
+        if pos + 4 > payload.len() { break; }
+        let len = u32::from_be_bytes([
+            payload[pos], payload[pos+1], payload[pos+2], payload[pos+3],
+        ]) as usize;
+        pos += 4;
+        if pos + len > payload.len() { break; }
+        bodies.push(payload[pos..pos+len].to_vec());
+        pos += len;
+    }
+    (sub_id, offset, bodies)
 }
 
 fn read_u16(buf: &[u8], pos: &mut usize) -> u16 {
