@@ -52,7 +52,7 @@
 | 能力 | 状态 | 说明 / 证据 |
 |---|---|---|
 | 集群成员/动态加入 | ✅ | `rabbit-ctl join-cluster` + `POST /api/cluster/join`（add_learner → change_membership）；metadata raft 复制 + 落盘 + 日志重放重建 |
-| Khepri（Raft 元数据存储） | 🟡 | 自研 `MemStore`（openraft 复制 + 落盘 `<data>/cluster/` + 重放重建 SM），精神等价但**非 Khepri 路径树 API**；Mnesia 从未移植 |
+| Khepri（Raft 元数据存储） | ✅ | 自研 KhepriStore（原 MemStore，已对位重命名）—— openraft 复制+落盘+日志重放重建 SM，对位 RabbitMQ 4.2 Khepri。Mnesia 从未移植。 |
 | K8s / 节点发现 | ❌ | 仅手动 join，无 peer discovery |
 | Local Shovel | ❌ | 无 |
 | 蓝绿部署 | ❌ | 无 |

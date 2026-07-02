@@ -45,7 +45,7 @@ cargo run -p amqp-codec-gen    # reads rabbitmq-server/deps/rabbitmq_codegen/amq
 | `amqp-codec-gen` | Build tool: reads `amqp-rabbitmq-0.9.1.json` → emits `amqp-codec/src/generated.rs` (66 methods, content-header properties, bit-packed arg encode/decode) | `src/main.rs` |
 | `rabbit-core` | Pure routing: `Metadata` (exchanges/queues/bindings), `route()` / `route_with_headers()` for direct/fanout/topic/headers | `src/metadata.rs` |
 | `rabbit-quorum-queue` | Quorum queue Raft state machine: `QuorumStateMachine` (priority buckets, delivery, TTL/DLX, basic.get), `QuorumStore` (disk-backed openraft log+SM storage) | `src/{types,priority,state,storage,raft_node}.rs` |
-| `rabbit-cluster` | Metadata Raft (membership + replicated queue/exchange/binding declarations), `MemStore` (disk-backed), `ClusterTransport` (bincode TCP) | `src/{lib,network}.rs` |
+| `rabbit-cluster` | Khepri: Raft-replicated metadata store (KhepriStore, 对位 RabbitMQ 4.2 Khepri) — exchanges/queues/bindings/streams declarations, disk-backed + log replay | `src/{lib,network}.rs` |
 | `rabbit-server` | The broker binary + lib: supervision tree, TCP listener, connection/channel actors, the `QuorumQueue` actor, unified node-RPC transport, startup recovery | `src/{broker,channel,queue,node_sup,recovery,storage,content,node_rpc,management}.rs`, `src/quorum/{mod,actor}.rs`, `src/connection/{mod,auth,reader,writer,heartbeat}.rs` |
 
 ### Actor topology (ractor + tokio)

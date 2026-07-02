@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Cluster support: openraft 0.9.x Raft metadata replication"
+description = "Khepri: Raft-replicated metadata store (openraft 0.9.x) — 对位 RabbitMQ 4.2 Khepri"
 
 [dependencies]
 rabbit-core = { path = "../rabbit-core" }

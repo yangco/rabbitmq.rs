@@ -4,7 +4,7 @@
 //! the right local actor via reconciliation.
 
 use rabbit_cluster::{
-    create_joining_node, create_single_node, network::serve_cluster_rpc, MemStore, MetaRequest,
+    create_joining_node, create_single_node, network::serve_cluster_rpc, KhepriStore, KhepriOp,
 };
 use std::time::Duration;
 
@@ -15,7 +15,7 @@ fn free_addr() -> String {
     addr.to_string()
 }
 
-async fn await_queue_type_on(store: &MemStore, name: &str, want: &str) -> bool {
+async fn await_queue_type_on(store: &KhepriStore, name: &str, want: &str) -> bool {
     for _ in 0..100 {
         if store.get_queue_types().await.get(name).map(|s| s.as_str()) == Some(want) {
             return true;
@@ -44,7 +44,7 @@ async fn declare_queue_replicates_type_to_peer() {
     r1.change_membership(vec![1, 2], true).await.unwrap();
 
     // Declare a quorum queue on node 1.
-    r1.client_write(MetaRequest::DeclareQueue {
+    r1.client_write(KhepriOp::DeclareQueue {
         name: "cq".into(),
         durable: true,
         exclusive: false,

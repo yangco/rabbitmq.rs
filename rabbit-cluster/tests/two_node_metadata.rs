@@ -7,7 +7,7 @@
 //! state machine.
 
 use rabbit_cluster::{
-    create_joining_node, create_single_node, network::serve_cluster_rpc, MemStore, MetaRequest,
+    create_joining_node, create_single_node, network::serve_cluster_rpc, KhepriStore, KhepriOp,
 };
 use std::time::Duration;
 
@@ -20,7 +20,7 @@ fn free_addr() -> String {
 }
 
 /// Poll a node's applied metadata until `exchange` appears, or time out (5s).
-async fn await_exchange_on(store: &MemStore, name: &str) -> bool {
+async fn await_exchange_on(store: &KhepriStore, name: &str) -> bool {
     for _ in 0..100 {
         if store.get_meta().await.exchanges.contains_key(name) {
             return true;
@@ -60,7 +60,7 @@ async fn two_nodes_replicate_metadata() {
         .expect("change_membership");
 
     // Write on the leader (node 1).
-    r1.client_write(MetaRequest::DeclareExchange {
+    r1.client_write(KhepriOp::DeclareExchange {
         name: "ex1".into(),
         exchange_type: "direct".into(),
         durable: true,

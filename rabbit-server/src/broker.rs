@@ -41,7 +41,7 @@ pub struct Broker {
     /// Metadata Raft store (cluster mode). The reconciliation loop reads
     /// applied queue metadata from it to spawn actors for queues declared on
     /// other nodes. None in standalone mode.
-    pub meta_store: Option<rabbit_cluster::MemStore>,
+    pub khepri: Option<rabbit_cluster::KhepriStore>,
 }
 
 impl Default for Broker {
@@ -55,7 +55,7 @@ impl Default for Broker {
             quorum_registry: crate::node_rpc::new_quorum_registry(),
             stream_registry: crate::node_rpc::new_stream_registry(),
             stream_groups: crate::node_rpc::new_stream_groups(),
-            meta_store: None,
+            khepri: None,
         }
     }
 }
@@ -83,7 +83,7 @@ impl Broker {
             quorum_registry: crate::node_rpc::new_quorum_registry(),
             stream_registry: crate::node_rpc::new_stream_registry(),
             stream_groups: crate::node_rpc::new_stream_groups(),
-            meta_store: None,
+            khepri: None,
         })))
     }
 
@@ -230,7 +230,7 @@ impl Broker {
         node_id: u64,
         addr: &str,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        let Some(store) = shared.read().unwrap().meta_store.clone() else {
+        let Some(store) = shared.read().unwrap().khepri.clone() else {
             return Ok(());
         };
         let types = store.get_queue_types().await;
@@ -257,7 +257,7 @@ impl Broker {
     pub async fn reconcile_streams(shared: &SharedBroker) {
         let (store, registry) = {
             let b = shared.read().unwrap();
-            (b.meta_store.clone(), b.stream_registry.clone())
+            (b.khepri.clone(), b.stream_registry.clone())
         };
         let Some(store) = store else { return; };
         let streams = store.get_streams().await;

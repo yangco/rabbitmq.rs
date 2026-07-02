@@ -28,14 +28,14 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::RwLock;
 use tracing::{error, info, warn};
 
-use crate::{ClusterConfig, NodeId};
+use crate::{KhepriConfig, NodeId};
 
 /// Wire envelope for Raft RPCs over TCP.
 #[derive(Serialize, Deserialize, Debug)]
 enum RpcMessage {
-    AppendEntries(AppendEntriesRequest<ClusterConfig>),
+    AppendEntries(AppendEntriesRequest<KhepriConfig>),
     Vote(VoteRequest<NodeId>),
-    InstallSnapshot(InstallSnapshotRequest<ClusterConfig>),
+    InstallSnapshot(InstallSnapshotRequest<KhepriConfig>),
 }
 
 /// Wire envelope for Raft RPC responses over TCP.
@@ -101,7 +101,7 @@ pub struct ClusterClient {
     addr: String,
 }
 
-impl RaftNetworkFactory<ClusterConfig> for ClusterTransport {
+impl RaftNetworkFactory<KhepriConfig> for ClusterTransport {
     type Network = ClusterClient;
 
     async fn new_client(&mut self, _target: NodeId, node: &BasicNode) -> Self::Network {
@@ -156,10 +156,10 @@ async fn rpc_roundtrip(addr: &str, msg: &RpcMessage) -> Result<RpcReply, String>
     bincode::deserialize(&resp_buf).map_err(|e| format!("deserialize reply: {e}"))
 }
 
-impl RaftNetwork<ClusterConfig> for ClusterClient {
+impl RaftNetwork<KhepriConfig> for ClusterClient {
     async fn append_entries(
         &mut self,
-        rpc: AppendEntriesRequest<ClusterConfig>,
+        rpc: AppendEntriesRequest<KhepriConfig>,
         _option: RPCOption,
     ) -> Result<AppendEntriesResponse<u64>, RPCError<u64, BasicNode, RaftError<u64>>> {
         match rpc_roundtrip(&self.addr, &RpcMessage::AppendEntries(rpc)).await {
@@ -171,7 +171,7 @@ impl RaftNetwork<ClusterConfig> for ClusterClient {
 
     async fn install_snapshot(
         &mut self,
-        rpc: InstallSnapshotRequest<ClusterConfig>,
+        rpc: InstallSnapshotRequest<KhepriConfig>,
         _option: RPCOption,
     ) -> Result<InstallSnapshotResponse<u64>, RPCError<u64, BasicNode, RaftError<u64, InstallSnapshotError>>> {
         match rpc_roundtrip(&self.addr, &RpcMessage::InstallSnapshot(rpc)).await {

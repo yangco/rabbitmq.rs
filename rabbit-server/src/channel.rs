@@ -156,7 +156,7 @@ impl Channel {
             }) => {
                 let et = parse_exchange_type(&type_).unwrap_or(ExchangeType::Direct);
                 if let Some(raft) = &state.raft {
-                    let _ = raft.client_write(rabbit_cluster::MetaRequest::DeclareExchange {
+                    let _ = raft.client_write(rabbit_cluster::KhepriOp::DeclareExchange {
                         name: exchange.clone(), exchange_type: type_.clone(), durable,
                     }).await;
                 }
@@ -287,7 +287,7 @@ impl Channel {
                     }
                 };
                 if let Some(raft) = &state.raft {
-                    let _ = raft.client_write(rabbit_cluster::MetaRequest::DeclareQueue {
+                    let _ = raft.client_write(rabbit_cluster::KhepriOp::DeclareQueue {
                         name: name.clone(), durable, exclusive, auto_delete,
                         primary_node: 0,
                         queue_type: "quorum".to_string(),
@@ -320,7 +320,7 @@ impl Channel {
                 queue, exchange, routing_key, arguments, ..
             }) => {
                 if let Some(raft) = &state.raft {
-                    let _ = raft.client_write(rabbit_cluster::MetaRequest::Bind {
+                    let _ = raft.client_write(rabbit_cluster::KhepriOp::Bind {
                         queue: queue.clone(), exchange: exchange.clone(), routing_key: routing_key.clone(),
                     }).await;
                 }
@@ -547,7 +547,7 @@ impl Channel {
             AmqpMethod::ExchangeDelete(args) => {
                 let amqp_codec::generated::ExchangeDeleteArgs { exchange, .. } = args;
                 if let Some(raft) = &state.raft {
-                    let _ = raft.client_write(rabbit_cluster::MetaRequest::DeleteExchange {
+                    let _ = raft.client_write(rabbit_cluster::KhepriOp::DeleteExchange {
                         name: exchange.clone(),
                     }).await;
                 }
@@ -560,7 +560,7 @@ impl Channel {
             AmqpMethod::QueueUnbind(args) => {
                 let amqp_codec::generated::QueueUnbindArgs { queue, exchange, routing_key, .. } = args;
                 if let Some(raft) = &state.raft {
-                    let _ = raft.client_write(rabbit_cluster::MetaRequest::Unbind {
+                    let _ = raft.client_write(rabbit_cluster::KhepriOp::Unbind {
                         queue: queue.clone(), exchange: exchange.clone(), routing_key: routing_key.clone(),
                     }).await;
                 }

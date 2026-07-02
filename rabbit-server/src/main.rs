@@ -35,7 +35,7 @@ async fn main() {
     let quorum_registry = rabbit_server::node_rpc::new_quorum_registry();
     let stream_registry = rabbit_server::node_rpc::new_stream_registry();
     // Filled with the metadata raft's store when cluster mode boots below.
-    let mut broker_meta_store: Option<rabbit_cluster::MemStore> = None;
+    let mut broker_khepri: Option<rabbit_cluster::KhepriStore> = None;
 
     // P11: cluster mode — if RABBITMQ_RS_NODE_ID is set, start the metadata
     // Raft group on the unified node-RPC listener.
@@ -70,7 +70,7 @@ async fn main() {
                 });
                 // Stash the store so the reconciliation loop can read applied
                 // metadata (queue declarations replicated from other nodes).
-                broker_meta_store = Some(store);
+                broker_khepri = Some(store);
                 Some(raft)
             }
             Err(e) => {
@@ -85,7 +85,7 @@ async fn main() {
     let (sup_ref, handle) = Actor::spawn(
         None,
         NodeSup,
-        NodeSupArgs { bind, data_dir, raft, quorum_registry, meta_store: broker_meta_store },
+        NodeSupArgs { bind, data_dir, raft, quorum_registry, khepri: broker_khepri },
     )
     .await
     .expect("failed to start NodeSup");

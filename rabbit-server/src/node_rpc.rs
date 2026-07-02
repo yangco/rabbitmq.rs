@@ -1,6 +1,6 @@
 //! Unified per-node Raft RPC transport.
 //!
-//! One TCP listener per node carries BOTH the metadata (`ClusterConfig`) Raft
+//! One TCP listener per node carries BOTH the metadata (`KhepriConfig`) Raft
 //! RPCs and every per-quorum-queue (`QuorumTypeConfig`) group's RPCs. The wire
 //! envelope tags them; per-quorum RPCs carry the queue name so the server
 //! dispatches to the right local raft handle via a shared registry.
@@ -21,7 +21,7 @@ use openraft::raft::{
     VoteRequest, VoteResponse,
 };
 use openraft::{BasicNode, Raft};
-use rabbit_cluster::ClusterConfig;
+use rabbit_cluster::KhepriConfig;
 use rabbit_quorum_queue::storage::QuorumTypeConfig;
 use rabbit_stream::storage::StreamTypeConfig;
 use serde::{Deserialize, Serialize};
@@ -30,7 +30,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::RwLock;
 use tracing::{error, info, warn};
 
-type MetaRaft = Raft<ClusterConfig>;
+type MetaRaft = Raft<KhepriConfig>;
 type QuorumRaftHandle = Raft<QuorumTypeConfig>;
 
 /// Process-wide registry: queue name → that group's local Raft handle.
@@ -79,9 +79,9 @@ enum NodeRpc {
 
 #[derive(Serialize, Deserialize, Debug)]
 enum MetaRpc {
-    AppendEntries(AppendEntriesRequest<ClusterConfig>),
+    AppendEntries(AppendEntriesRequest<KhepriConfig>),
     Vote(VoteRequest<u64>),
-    InstallSnapshot(InstallSnapshotRequest<ClusterConfig>),
+    InstallSnapshot(InstallSnapshotRequest<KhepriConfig>),
 }
 
 #[derive(Serialize, Deserialize, Debug)]
@@ -288,9 +288,9 @@ fn net_err_snap<E: std::fmt::Display>(
     RPCError::Unreachable(Unreachable::new(&openraft::anyerror::AnyError::error(e.to_string())))
 }
 
-// ---- Metadata (ClusterConfig) factory ----
+// ---- Metadata (KhepriConfig) factory ----
 
-/// `RaftNetworkFactory<ClusterConfig>` that wraps metadata RPCs in
+/// `RaftNetworkFactory<KhepriConfig>` that wraps metadata RPCs in
 /// `NodeRpc::ClusterMeta` and sends them to the target node's unified listener
 /// (its `BasicNode.addr`, the cluster bind port).
 #[derive(Clone, Default)]
@@ -301,7 +301,7 @@ pub struct MetaClient {
     addr: String,
 }
 
-impl RaftNetworkFactory<ClusterConfig> for MetaFactory {
+impl RaftNetworkFactory<KhepriConfig> for MetaFactory {
     type Network = MetaClient;
     async fn new_client(&mut self, _target: u64, node: &BasicNode) -> Self::Network {
         MetaClient {
@@ -310,10 +310,10 @@ impl RaftNetworkFactory<ClusterConfig> for MetaFactory {
     }
 }
 
-impl RaftNetwork<ClusterConfig> for MetaClient {
+impl RaftNetwork<KhepriConfig> for MetaClient {
     async fn append_entries(
         &mut self,
-        rpc: AppendEntriesRequest<ClusterConfig>,
+        rpc: AppendEntriesRequest<KhepriConfig>,
         _option: RPCOption,
     ) -> Result<AppendEntriesResponse<u64>, RPCError<u64, BasicNode, RaftError<u64>>> {
         match rpc_roundtrip(&self.addr, &NodeRpc::ClusterMeta(MetaRpc::AppendEntries(rpc))).await {
@@ -324,7 +324,7 @@ impl RaftNetwork<ClusterConfig> for MetaClient {
     }
     async fn install_snapshot(
         &mut self,
-        rpc: InstallSnapshotRequest<ClusterConfig>,
+        rpc: InstallSnapshotRequest<KhepriConfig>,
         _option: RPCOption,
     ) -> Result<InstallSnapshotResponse<u64>, RPCError<u64, BasicNode, RaftError<u64, InstallSnapshotError>>> {
         match rpc_roundtrip(&self.addr, &NodeRpc::ClusterMeta(MetaRpc::InstallSnapshot(rpc))).await {

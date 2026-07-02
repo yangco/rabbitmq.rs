@@ -3,7 +3,7 @@
 //! Tests Raft metadata replication: declare on one node → visible on another
 //! after Raft consensus.
 
-use rabbit_cluster::{create_single_node, MetaRequest, NodeId, Raft};
+use rabbit_cluster::{create_single_node, KhepriOp, NodeId, Raft};
 
 /// Wait for a Raft node to become leader (timeout 5s).
 async fn wait_for_leader(raft: &Raft) -> NodeId {
@@ -29,7 +29,7 @@ async fn single_node_cluster_write_and_read() {
     assert_eq!(leader, 1);
 
     // Write metadata.
-    raft.client_write(MetaRequest::DeclareExchange {
+    raft.client_write(KhepriOp::DeclareExchange {
         name: "test_x".into(),
         exchange_type: "direct".into(),
         durable: false,
@@ -42,7 +42,7 @@ async fn single_node_cluster_write_and_read() {
     assert!(meta.exchanges.contains_key("test_x"));
 
     // Write a queue + bind.
-    raft.client_write(MetaRequest::DeclareQueue {
+    raft.client_write(KhepriOp::DeclareQueue {
         name: "test_q".into(),
         durable: false,
         exclusive: false,
@@ -53,7 +53,7 @@ async fn single_node_cluster_write_and_read() {
     .await
     .unwrap();
 
-    raft.client_write(MetaRequest::Bind {
+    raft.client_write(KhepriOp::Bind {
         queue: "test_q".into(),
         exchange: "test_x".into(),
         routing_key: "rk".into(),
@@ -72,7 +72,7 @@ async fn single_node_queue_primary_tracking() {
         .await
         .unwrap();
 
-    raft.client_write(MetaRequest::DeclareQueue {
+    raft.client_write(KhepriOp::DeclareQueue {
         name: "q1".into(),
         durable: false,
         exclusive: false,
@@ -83,7 +83,7 @@ async fn single_node_queue_primary_tracking() {
     .await
     .unwrap();
 
-    raft.client_write(MetaRequest::DeclareQueue {
+    raft.client_write(KhepriOp::DeclareQueue {
         name: "q2".into(),
         durable: false,
         exclusive: false,
@@ -105,7 +105,7 @@ async fn single_node_delete_cascades() {
         .await
         .unwrap();
 
-    raft.client_write(MetaRequest::DeclareExchange {
+    raft.client_write(KhepriOp::DeclareExchange {
         name: "x".into(),
         exchange_type: "direct".into(),
         durable: false,
@@ -113,7 +113,7 @@ async fn single_node_delete_cascades() {
     .await
     .unwrap();
 
-    raft.client_write(MetaRequest::DeclareQueue {
+    raft.client_write(KhepriOp::DeclareQueue {
         name: "q".into(),
         durable: false,
         exclusive: false,
@@ -124,7 +124,7 @@ async fn single_node_delete_cascades() {
     .await
     .unwrap();
 
-    raft.client_write(MetaRequest::Bind {
+    raft.client_write(KhepriOp::Bind {
         queue: "q".into(),
         exchange: "x".into(),
         routing_key: "rk".into(),
@@ -133,7 +133,7 @@ async fn single_node_delete_cascades() {
     .unwrap();
 
     // Delete queue → binding cleaned.
-    raft.client_write(MetaRequest::DeleteQueue { name: "q".into() })
+    raft.client_write(KhepriOp::DeleteQueue { name: "q".into() })
         .await
         .unwrap();
 
@@ -142,7 +142,7 @@ async fn single_node_delete_cascades() {
     assert!(meta.bindings.get("x").map_or(true, |v| v.is_empty()));
 
     // Delete exchange.
-    raft.client_write(MetaRequest::DeleteExchange { name: "x".into() })
+    raft.client_write(KhepriOp::DeleteExchange { name: "x".into() })
         .await
         .unwrap();
 

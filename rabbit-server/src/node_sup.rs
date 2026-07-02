@@ -36,7 +36,7 @@ pub struct NodeSupArgs {
     pub quorum_registry: crate::node_rpc::QuorumRaftRegistry,
     /// Metadata Raft store (cluster mode). Reconciliation reads applied queue
     /// metadata from it. None in standalone mode.
-    pub meta_store: Option<rabbit_cluster::MemStore>,
+    pub khepri: Option<rabbit_cluster::KhepriStore>,
 }
 
 /// Top-level supervisor actor.
@@ -68,13 +68,13 @@ impl Actor for NodeSup {
         // spawned in `main`) so per-quorum-queue actors register where inbound
         // RPCs are dispatched.
         broker.write().unwrap().quorum_registry = args.quorum_registry;
-        broker.write().unwrap().meta_store = args.meta_store.clone();
+        broker.write().unwrap().khepri = args.khepri.clone();
 
         // Cluster mode: spawn a reconciliation loop that materializes quorum
         // queues declared on other nodes (their DeclareQueue replicates via the
         // metadata raft; this loop spawns the local actor for each). 对位:
         // rabbit_amqqueue `spawn_quorum_queue` on metadata change.
-        if args.meta_store.is_some() {
+        if args.khepri.is_some() {
             let broker_clone = broker.clone();
             tokio::spawn(async move {
                 let mut ticker = tokio::time::interval(Duration::from_millis(250));
@@ -100,7 +100,7 @@ impl Actor for NodeSup {
         // Stream reconciliation loop: mirror of the quorum loop — spawn a local
         // stream raft for any stream declared via the metadata raft but not yet
         // in the stream registry.
-        if args.meta_store.is_some() {
+        if args.khepri.is_some() {
             let broker_clone = broker.clone();
             tokio::spawn(async move {
                 let mut ticker = tokio::time::interval(Duration::from_millis(250));

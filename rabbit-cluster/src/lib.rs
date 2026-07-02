@@ -21,17 +21,17 @@ use serde::{Deserialize, Serialize};
 // ---- Types ----
 
 declare_raft_types!(
-    pub ClusterConfig:
-        D = MetaRequest,
-        R = MetaResponse,
+    pub KhepriConfig:
+        D = KhepriOp,
+        R = KhepriReply,
 );
 
 pub type NodeId = u64;
 pub use openraft::BasicNode as Node;
-pub type Raft = openraft::Raft<ClusterConfig>;
+pub type Raft = openraft::Raft<KhepriConfig>;
 
 #[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
-pub enum MetaRequest {
+pub enum KhepriOp {
     DeclareExchange { name: String, exchange_type: String, durable: bool },
     DeleteExchange { name: String },
     DeclareQueue { name: String, durable: bool, exclusive: bool, auto_delete: bool, primary_node: NodeId, queue_type: String },
@@ -43,12 +43,12 @@ pub enum MetaRequest {
 }
 
 #[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
-pub struct MetaResponse { pub ok: bool }
+pub struct KhepriReply { pub ok: bool }
 
 // ---- State machine data ----
 
 #[derive(Default)]
-pub struct MetaStateMachine {
+pub struct KhepriStateMachine {
     pub meta: Metadata,
     pub queue_primaries: BTreeMap<String, NodeId>,
     /// Queue name → queue type ("classic" | "quorum"), replicated so every
@@ -70,60 +70,60 @@ fn parse_exchange_type(s: &str) -> ExchangeType {
     }
 }
 
-impl MetaStateMachine {
-    fn apply_meta(&mut self, req: &MetaRequest) -> MetaResponse {
+impl KhepriStateMachine {
+    fn apply_khepri(&mut self, req: &KhepriOp) -> KhepriReply {
         match req {
-            MetaRequest::DeclareExchange { name, exchange_type, durable } => {
+            KhepriOp::DeclareExchange { name, exchange_type, durable } => {
                 self.meta.declare_exchange(Exchange {
                     name: name.clone(), exchange_type: parse_exchange_type(exchange_type), durable: *durable,
                 });
             }
-            MetaRequest::DeleteExchange { name } => {
+            KhepriOp::DeleteExchange { name } => {
                 self.meta.exchanges.remove(name);
                 self.meta.bindings.remove(name);
             }
-            MetaRequest::DeclareQueue { name, durable, exclusive, auto_delete, primary_node, queue_type } => {
+            KhepriOp::DeclareQueue { name, durable, exclusive, auto_delete, primary_node, queue_type } => {
                 self.meta.declare_queue(QueueMeta {
                     name: name.clone(), durable: *durable, exclusive: *exclusive, auto_delete: *auto_delete,
                 });
                 self.queue_primaries.insert(name.clone(), *primary_node);
                 self.queue_types.insert(name.clone(), queue_type.clone());
             }
-            MetaRequest::DeleteQueue { name } => {
+            KhepriOp::DeleteQueue { name } => {
                 self.meta.queues.remove(name);
                 self.queue_primaries.remove(name);
                 self.queue_types.remove(name);
                 for binds in self.meta.bindings.values_mut() { binds.retain(|b| b.queue != *name); }
             }
-            MetaRequest::Bind { queue, exchange, routing_key } => {
+            KhepriOp::Bind { queue, exchange, routing_key } => {
                 self.meta.bind(queue, exchange, routing_key, amqp_codec::domain::FieldTable::new());
             }
-            MetaRequest::Unbind { queue, exchange, routing_key } => {
+            KhepriOp::Unbind { queue, exchange, routing_key } => {
                 if let Some(binds) = self.meta.bindings.get_mut(exchange) {
                     binds.retain(|b| !(b.queue == *queue && b.routing_key == *routing_key));
                 }
             }
-            MetaRequest::DeclareStream { name, max_length_bytes, max_age_ms } => {
+            KhepriOp::DeclareStream { name, max_length_bytes, max_age_ms } => {
                 self.streams.insert(name.clone(), (*max_length_bytes, *max_age_ms));
             }
-            MetaRequest::DeleteStream { name } => {
+            KhepriOp::DeleteStream { name } => {
                 self.streams.remove(name);
             }
         }
-        MetaResponse { ok: true }
+        KhepriReply { ok: true }
     }
 }
 
 // ---- Snapshot builder ----
 
 #[derive(Clone)]
-pub struct MetaSnapshotBuilder {
+pub struct KhepriSnapshotBuilder {
     last_applied: Option<LogId<NodeId>>,
     last_membership: StoredMembership<NodeId, Node>,
 }
 
-impl RaftSnapshotBuilder<ClusterConfig> for MetaSnapshotBuilder {
-    async fn build_snapshot(&mut self) -> Result<Snapshot<ClusterConfig>, StorageError<NodeId>> {
+impl RaftSnapshotBuilder<KhepriConfig> for KhepriSnapshotBuilder {
+    async fn build_snapshot(&mut self) -> Result<Snapshot<KhepriConfig>, StorageError<NodeId>> {
         Ok(Snapshot {
             meta: SnapshotMeta { last_log_id: self.last_applied, last_membership: self.last_membership.clone(), snapshot_id: Default::default() },
             snapshot: Box::new(Cursor::new(Vec::new())),
@@ -134,8 +134,8 @@ impl RaftSnapshotBuilder<ClusterConfig> for MetaSnapshotBuilder {
 // ---- In-memory store (optionally disk-backed) ----
 
 #[derive(Clone)]
-pub struct MemStore {
-    inner: Arc<tokio::sync::RwLock<MemStoreInner>>,
+pub struct KhepriStore {
+    inner: Arc<tokio::sync::RwLock<KhepriStoreInner>>,
     /// Persistence dir (`<data>/cluster/`). None = pure in-memory. When Some,
     /// the log + vote + committed + last_purged persist to `<dir>/store.json`;
     /// on reopen the SM rebuilds by replaying the log (the source of truth),
@@ -144,28 +144,28 @@ pub struct MemStore {
     dir: Option<std::path::PathBuf>,
 }
 
-/// Persistable subset of [`MemStoreInner`] — everything except the SM, which
+/// Persistable subset of [`KhepriStoreInner`] — everything except the SM, which
 /// is rebuilt from the log on reopen.
 #[derive(Serialize, Deserialize)]
-struct MemPersisted {
-    log: Vec<Entry<ClusterConfig>>,
+struct KhepriPersisted {
+    log: Vec<Entry<KhepriConfig>>,
     last_purged: Option<LogId<NodeId>>,
     committed: Option<LogId<NodeId>>,
     vote: Option<Vote<NodeId>>,
 }
 
 #[derive(Default)]
-struct MemStoreInner {
-    log: Vec<Entry<ClusterConfig>>,
+struct KhepriStoreInner {
+    log: Vec<Entry<KhepriConfig>>,
     last_purged: Option<LogId<NodeId>>,
     committed: Option<LogId<NodeId>>,
     vote: Option<Vote<NodeId>>,
-    sm: MetaStateMachine,
+    sm: KhepriStateMachine,
 }
 
-impl MemStore {
+impl KhepriStore {
     pub fn new() -> Self {
-        Self { inner: Arc::new(tokio::sync::RwLock::new(MemStoreInner::default())), dir: None }
+        Self { inner: Arc::new(tokio::sync::RwLock::new(KhepriStoreInner::default())), dir: None }
     }
 
     /// Open (or create) a disk-backed store. Existing log + bookkeeping load
@@ -174,33 +174,33 @@ impl MemStore {
         let path = dir.join("store.json");
         let inner = match std::fs::read(&path) {
             Ok(bytes) => {
-                let p: MemPersisted = serde_json::from_slice(&bytes)
+                let p: KhepriPersisted = serde_json::from_slice(&bytes)
                     .map_err(|e| std::io::Error::other(format!("decode {}: {e}", path.display())))?;
-                let mut sm = MetaStateMachine::default();
+                let mut sm = KhepriStateMachine::default();
                 for entry in &p.log {
                     match &entry.payload {
                         EntryPayload::Blank => {}
-                        EntryPayload::Normal(req) => { sm.apply_meta(req); }
+                        EntryPayload::Normal(req) => { sm.apply_khepri(req); }
                         EntryPayload::Membership(m) => {
                             sm.last_membership = StoredMembership::new(Some(entry.log_id), m.clone());
                         }
                     }
                     sm.last_applied = Some(entry.log_id);
                 }
-                MemStoreInner { log: p.log, last_purged: p.last_purged, committed: p.committed, vote: p.vote, sm }
+                KhepriStoreInner { log: p.log, last_purged: p.last_purged, committed: p.committed, vote: p.vote, sm }
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 std::fs::create_dir_all(&dir)?;
-                MemStoreInner::default()
+                KhepriStoreInner::default()
             }
             Err(e) => return Err(e),
         };
         Ok(Self { inner: Arc::new(tokio::sync::RwLock::new(inner)), dir: Some(dir) })
     }
 
-    fn persist_locked(inner: &MemStoreInner, dir: &Option<std::path::PathBuf>) {
+    fn persist_locked(inner: &KhepriStoreInner, dir: &Option<std::path::PathBuf>) {
         let Some(dir) = dir else { return };
-        let data = MemPersisted {
+        let data = KhepriPersisted {
             log: inner.log.clone(),
             last_purged: inner.last_purged,
             committed: inner.committed,
@@ -224,16 +224,16 @@ impl MemStore {
     /// Stream name → (max_length_bytes, max_age_ms) config.
     pub async fn get_streams(&self) -> BTreeMap<String, (Option<u64>, Option<u64>)> { self.inner.read().await.sm.streams.clone() }
 }
-impl Default for MemStore { fn default() -> Self { Self::new() } }
+impl Default for KhepriStore { fn default() -> Self { Self::new() } }
 
 #[derive(Clone)]
-pub struct MemLogReader { inner: Arc<tokio::sync::RwLock<MemStoreInner>> }
+pub struct KhepriLogReader { inner: Arc<tokio::sync::RwLock<KhepriStoreInner>> }
 
 
-impl RaftLogReader<ClusterConfig> for MemLogReader {
+impl RaftLogReader<KhepriConfig> for KhepriLogReader {
     async fn try_get_log_entries<RB: RangeBounds<u64> + Clone + std::fmt::Debug + OptionalSend>(
         &mut self, range: RB,
-    ) -> Result<Vec<Entry<ClusterConfig>>, StorageError<NodeId>> {
+    ) -> Result<Vec<Entry<KhepriConfig>>, StorageError<NodeId>> {
         let inner = self.inner.read().await;
         let start = match range.start_bound() {
             std::ops::Bound::Included(&n) => n as usize,
@@ -251,11 +251,11 @@ impl RaftLogReader<ClusterConfig> for MemLogReader {
     }
 }
 
-// MemStore also implements RaftLogReader (required by RaftLogStorage supertrait).
-impl RaftLogReader<ClusterConfig> for MemStore {
+// KhepriStore also implements RaftLogReader (required by RaftLogStorage supertrait).
+impl RaftLogReader<KhepriConfig> for KhepriStore {
     async fn try_get_log_entries<RB: RangeBounds<u64> + Clone + std::fmt::Debug + OptionalSend>(
         &mut self, range: RB,
-    ) -> Result<Vec<Entry<ClusterConfig>>, StorageError<NodeId>> {
+    ) -> Result<Vec<Entry<KhepriConfig>>, StorageError<NodeId>> {
         let inner = self.inner.read().await;
         let start = match range.start_bound() {
             std::ops::Bound::Included(&n) => n as usize,
@@ -274,15 +274,15 @@ impl RaftLogReader<ClusterConfig> for MemStore {
 }
 
 
-impl RaftLogStorage<ClusterConfig> for MemStore {
-    type LogReader = MemLogReader;
+impl RaftLogStorage<KhepriConfig> for KhepriStore {
+    type LogReader = KhepriLogReader;
 
-    async fn get_log_state(&mut self) -> Result<LogState<ClusterConfig>, StorageError<NodeId>> {
+    async fn get_log_state(&mut self) -> Result<LogState<KhepriConfig>, StorageError<NodeId>> {
         let inner = self.inner.read().await;
         Ok(LogState { last_purged_log_id: inner.last_purged, last_log_id: inner.log.last().map(|e| e.log_id) })
     }
     async fn get_log_reader(&mut self) -> Self::LogReader {
-        MemLogReader { inner: self.inner.clone() }
+        KhepriLogReader { inner: self.inner.clone() }
     }
     async fn save_vote(&mut self, vote: &Vote<NodeId>) -> Result<(), StorageError<NodeId>> {
         let mut inner = self.inner.write().await;
@@ -302,8 +302,8 @@ impl RaftLogStorage<ClusterConfig> for MemStore {
     async fn read_committed(&mut self) -> Result<Option<LogId<NodeId>>, StorageError<NodeId>> {
         Ok(self.inner.read().await.committed)
     }
-    async fn append<I>(&mut self, entries: I, callback: LogFlushed<ClusterConfig>) -> Result<(), StorageError<NodeId>>
-    where I: IntoIterator<Item = Entry<ClusterConfig>> + OptionalSend, I::IntoIter: OptionalSend,
+    async fn append<I>(&mut self, entries: I, callback: LogFlushed<KhepriConfig>) -> Result<(), StorageError<NodeId>>
+    where I: IntoIterator<Item = Entry<KhepriConfig>> + OptionalSend, I::IntoIter: OptionalSend,
     {
         let mut inner = self.inner.write().await;
         for entry in entries {
@@ -330,23 +330,23 @@ impl RaftLogStorage<ClusterConfig> for MemStore {
 }
 
 
-impl RaftStateMachine<ClusterConfig> for MemStore {
-    type SnapshotBuilder = MetaSnapshotBuilder;
+impl RaftStateMachine<KhepriConfig> for KhepriStore {
+    type SnapshotBuilder = KhepriSnapshotBuilder;
 
     async fn applied_state(&mut self) -> Result<(Option<LogId<NodeId>>, StoredMembership<NodeId, Node>), StorageError<NodeId>> {
         let inner = self.inner.read().await;
         Ok((inner.sm.last_applied, inner.sm.last_membership.clone()))
     }
-    async fn apply<I>(&mut self, entries: I) -> Result<Vec<MetaResponse>, StorageError<NodeId>>
-    where I: IntoIterator<Item = Entry<ClusterConfig>> + OptionalSend, I::IntoIter: OptionalSend,
+    async fn apply<I>(&mut self, entries: I) -> Result<Vec<KhepriReply>, StorageError<NodeId>>
+    where I: IntoIterator<Item = Entry<KhepriConfig>> + OptionalSend, I::IntoIter: OptionalSend,
     {
         let mut inner = self.inner.write().await;
         let mut results = Vec::new();
         for entry in entries {
             let res = match &entry.payload {
-                EntryPayload::Blank => MetaResponse { ok: true },
-                EntryPayload::Normal(req) => inner.sm.apply_meta(req),
-                EntryPayload::Membership(m) => { inner.sm.last_membership = StoredMembership::new(Some(entry.log_id), m.clone()); MetaResponse { ok: true } }
+                EntryPayload::Blank => KhepriReply { ok: true },
+                EntryPayload::Normal(req) => inner.sm.apply_khepri(req),
+                EntryPayload::Membership(m) => { inner.sm.last_membership = StoredMembership::new(Some(entry.log_id), m.clone()); KhepriReply { ok: true } }
             };
             inner.sm.last_applied = Some(entry.log_id);
             results.push(res);
@@ -355,7 +355,7 @@ impl RaftStateMachine<ClusterConfig> for MemStore {
     }
     async fn get_snapshot_builder(&mut self) -> Self::SnapshotBuilder {
         let inner = self.inner.read().await;
-        MetaSnapshotBuilder { last_applied: inner.sm.last_applied, last_membership: inner.sm.last_membership.clone() }
+        KhepriSnapshotBuilder { last_applied: inner.sm.last_applied, last_membership: inner.sm.last_membership.clone() }
     }
     async fn begin_receiving_snapshot(&mut self) -> Result<Box<Cursor<Vec<u8>>>, StorageError<NodeId>> {
         Ok(Box::new(Cursor::new(Vec::new())))
@@ -363,7 +363,7 @@ impl RaftStateMachine<ClusterConfig> for MemStore {
     async fn install_snapshot(&mut self, _meta: &SnapshotMeta<NodeId, Node>, _snapshot: Box<Cursor<Vec<u8>>>) -> Result<(), StorageError<NodeId>> {
         Ok(())
     }
-    async fn get_current_snapshot(&mut self) -> Result<Option<Snapshot<ClusterConfig>>, StorageError<NodeId>> {
+    async fn get_current_snapshot(&mut self) -> Result<Option<Snapshot<KhepriConfig>>, StorageError<NodeId>> {
         Ok(None)
     }
 }
@@ -379,19 +379,19 @@ pub use network::{ClusterClient, ClusterTransport, serve_cluster_rpc};
 
 // ---- Helpers ----
 
-/// Build a Raft instance backed by `MemStore` + a caller-supplied network
+/// Build a Raft instance backed by `KhepriStore` + a caller-supplied network
 /// factory, without initializing membership. Shared by seed and joining paths.
-async fn build_node_with<N: RaftNetworkFactory<ClusterConfig>>(
+async fn build_node_with<N: RaftNetworkFactory<KhepriConfig>>(
     node_id: NodeId,
     network: N,
     meta_dir: Option<std::path::PathBuf>,
-) -> Result<(Raft, MemStore), Box<dyn std::error::Error + Send + Sync>> {
+) -> Result<(Raft, KhepriStore), Box<dyn std::error::Error + Send + Sync>> {
     let config = Arc::new(openraft::Config {
         heartbeat_interval: 500, election_timeout_min: 1500, election_timeout_max: 3000, ..Default::default()
     }.validate().unwrap());
     let store = match meta_dir {
-        Some(d) => MemStore::open(d)?,
-        None => MemStore::new(),
+        Some(d) => KhepriStore::open(d)?,
+        None => KhepriStore::new(),
     };
     let raft = Raft::new(node_id, config, network, store.clone(), store.clone()).await
         .map_err(|e| format!("Raft::new failed: {e:?}"))?;
@@ -400,12 +400,12 @@ async fn build_node_with<N: RaftNetworkFactory<ClusterConfig>>(
 
 /// Bootstrap a seed node with a caller-supplied network factory: build + initialize
 /// a single-member cluster. `meta_dir` persists the raft log across restart.
-pub async fn create_single_node_with<N: RaftNetworkFactory<ClusterConfig>>(
+pub async fn create_single_node_with<N: RaftNetworkFactory<KhepriConfig>>(
     node_id: NodeId,
     addr: String,
     network: N,
     meta_dir: Option<std::path::PathBuf>,
-) -> Result<(Raft, MemStore), Box<dyn std::error::Error + Send + Sync>> {
+) -> Result<(Raft, KhepriStore), Box<dyn std::error::Error + Send + Sync>> {
     let store_was_empty = meta_dir.as_ref().map(|d| !d.join("store.json").exists()).unwrap_or(true);
     let (raft, store) = build_node_with(node_id, network, meta_dir).await?;
     // Initialize only on first boot; a reopened store already has the group.
@@ -419,18 +419,18 @@ pub async fn create_single_node_with<N: RaftNetworkFactory<ClusterConfig>>(
 }
 
 /// Build a joining node with a caller-supplied network factory (no `initialize`).
-pub async fn create_joining_node_with<N: RaftNetworkFactory<ClusterConfig>>(
+pub async fn create_joining_node_with<N: RaftNetworkFactory<KhepriConfig>>(
     node_id: NodeId,
     network: N,
     meta_dir: Option<std::path::PathBuf>,
-) -> Result<(Raft, MemStore), Box<dyn std::error::Error + Send + Sync>> {
+) -> Result<(Raft, KhepriStore), Box<dyn std::error::Error + Send + Sync>> {
     build_node_with(node_id, network, meta_dir).await
 }
 
 /// Bootstrap a seed node with the default `ClusterTransport`: build the Raft
 /// instance and initialize it as a single-member cluster (self-elects leader).
 /// Use for the first node of a cluster, or a standalone single node.
-pub async fn create_single_node(node_id: NodeId, addr: String) -> Result<(Raft, MemStore), Box<dyn std::error::Error + Send + Sync>> {
+pub async fn create_single_node(node_id: NodeId, addr: String) -> Result<(Raft, KhepriStore), Box<dyn std::error::Error + Send + Sync>> {
     create_single_node_with(node_id, addr, ClusterTransport::new(), None).await
 }
 
@@ -441,7 +441,7 @@ pub async fn create_single_node(node_id: NodeId, addr: String) -> Result<(Raft, 
 /// holds it in the membership entry); kept for signature symmetry with
 /// `create_single_node`. 对位: openraft dynamic-membership join — joining nodes
 /// skip `initialize` and wait to be added by the seed.
-pub async fn create_joining_node(node_id: NodeId, _addr: String) -> Result<(Raft, MemStore), Box<dyn std::error::Error + Send + Sync>> {
+pub async fn create_joining_node(node_id: NodeId, _addr: String) -> Result<(Raft, KhepriStore), Box<dyn std::error::Error + Send + Sync>> {
     create_joining_node_with(node_id, ClusterTransport::new(), None).await
 }
 
@@ -521,27 +521,27 @@ mod tests {
 
     #[test]
     fn apply_declare_exchange() {
-        let mut sm = MetaStateMachine::default();
-        sm.apply_meta(&MetaRequest::DeclareExchange { name: "ex".into(), exchange_type: "direct".into(), durable: true });
+        let mut sm = KhepriStateMachine::default();
+        sm.apply_khepri(&KhepriOp::DeclareExchange { name: "ex".into(), exchange_type: "direct".into(), durable: true });
         assert!(sm.meta.exchanges.contains_key("ex"));
     }
 
     #[test]
     fn apply_bind_and_route() {
-        let mut sm = MetaStateMachine::default();
-        sm.apply_meta(&MetaRequest::DeclareExchange { name: "x".into(), exchange_type: "direct".into(), durable: false });
-        sm.apply_meta(&MetaRequest::DeclareQueue { name: "q".into(), durable: false, exclusive: false, auto_delete: false, primary_node: 1, queue_type: "classic".into() });
-        sm.apply_meta(&MetaRequest::Bind { queue: "q".into(), exchange: "x".into(), routing_key: "rk".into() });
+        let mut sm = KhepriStateMachine::default();
+        sm.apply_khepri(&KhepriOp::DeclareExchange { name: "x".into(), exchange_type: "direct".into(), durable: false });
+        sm.apply_khepri(&KhepriOp::DeclareQueue { name: "q".into(), durable: false, exclusive: false, auto_delete: false, primary_node: 1, queue_type: "classic".into() });
+        sm.apply_khepri(&KhepriOp::Bind { queue: "q".into(), exchange: "x".into(), routing_key: "rk".into() });
         assert_eq!(sm.meta.route("x", "rk"), vec!["q".to_string()]);
     }
 
     #[tokio::test]
     async fn single_node_raft_write_read() {
         let (raft, store) = create_single_node(1, "127.0.0.1:5673".into()).await.unwrap();
-        let resp = raft.client_write(MetaRequest::DeclareExchange {
+        let resp = raft.client_write(KhepriOp::DeclareExchange {
             name: "test_ex".into(), exchange_type: "direct".into(), durable: true,
         }).await.unwrap();
-        assert_eq!(resp.data, MetaResponse { ok: true });
+        assert_eq!(resp.data, KhepriReply { ok: true });
         assert!(store.get_meta().await.exchanges.contains_key("test_ex"));
     }
 }

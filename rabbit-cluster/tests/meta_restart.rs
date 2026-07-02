@@ -1,8 +1,8 @@
-//! Metadata raft survives restart: a MemStore reopened from disk replays its
+//! Metadata raft survives restart: a KhepriStore reopened from disk replays its
 //! log and rebuilds the applied metadata, so queue declarations (and their
 //! types) made before the restart are still present on the next boot.
 
-use rabbit_cluster::{network::serve_cluster_rpc, MetaRequest};
+use rabbit_cluster::{network::serve_cluster_rpc, KhepriOp};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -38,7 +38,7 @@ async fn metadata_raft_survives_restart() {
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    r1.client_write(MetaRequest::DeclareQueue {
+    r1.client_write(KhepriOp::DeclareQueue {
         name: "cq".into(),
         durable: true,
         exclusive: false,

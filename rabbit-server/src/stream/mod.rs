@@ -241,7 +241,7 @@ async fn process(
             // Also replicate via metadata raft (so other nodes spawn a replica).
             let meta_raft = broker.read().unwrap().raft.clone();
             if let Some(raft) = &meta_raft {
-                let _ = raft.client_write(rabbit_cluster::MetaRequest::DeclareStream {
+                let _ = raft.client_write(rabbit_cluster::KhepriOp::DeclareStream {
                     name: name.clone(), max_length_bytes: None, max_age_ms: None,
                 }).await;
             }
@@ -252,7 +252,7 @@ async fn process(
             registry.write().await.remove(&name);
             let meta_raft = broker.read().unwrap().raft.clone();
             if let Some(raft) = &meta_raft {
-                let _ = raft.client_write(rabbit_cluster::MetaRequest::DeleteStream { name }).await;
+                let _ = raft.client_write(rabbit_cluster::KhepriOp::DeleteStream { name }).await;
             }
             vec![Frame::response(cmd::DELETE_STREAM, command::encode_simple_response(corr, code::OK))]
         }
