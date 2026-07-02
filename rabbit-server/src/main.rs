@@ -33,6 +33,7 @@ async fn main() {
     // (actors register here) and the unified node-RPC server (dispatches
     // inbound quorum RPCs from here).
     let quorum_registry = rabbit_server::node_rpc::new_quorum_registry();
+    let stream_registry = rabbit_server::node_rpc::new_stream_registry();
     // Filled with the metadata raft's store when cluster mode boots below.
     let mut broker_meta_store: Option<rabbit_cluster::MemStore> = None;
 
@@ -63,8 +64,9 @@ async fn main() {
                 // node for both metadata and per-quorum-queue RPCs.
                 let raft_clone = raft.clone();
                 let reg = quorum_registry.clone();
+                let sreg = stream_registry.clone();
                 tokio::spawn(async move {
-                    rabbit_server::node_rpc::serve_node_rpc(&cluster_bind, Some(raft_clone), reg).await;
+                    rabbit_server::node_rpc::serve_node_rpc(&cluster_bind, Some(raft_clone), reg, sreg).await;
                 });
                 // Stash the store so the reconciliation loop can read applied
                 // metadata (queue declarations replicated from other nodes).

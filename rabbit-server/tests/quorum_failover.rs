@@ -15,7 +15,7 @@ use bytes::Bytes;
 use rabbit_quorum_queue::storage::Node;
 use rabbit_quorum_queue::types::{Msg, QueueConfig};
 use rabbit_quorum_queue::{ApplyOutcome, QuorumCommand, QuorumRaft};
-use rabbit_server::node_rpc::{new_quorum_registry, serve_node_rpc, QuorumFactory};
+use rabbit_server::node_rpc::{new_quorum_registry, new_stream_registry, serve_node_rpc, QuorumFactory};
 use std::collections::BTreeMap;
 use std::time::Duration;
 
@@ -77,7 +77,7 @@ async fn three_node_quorum_survives_leader_kill() {
     {
         let pa = pa.clone();
         let reg = reg_a.clone();
-        tokio::spawn(async move { serve_node_rpc(&pa, None, reg).await; });
+        tokio::spawn(async move { serve_node_rpc(&pa, None, reg, new_stream_registry()).await; });
     }
 
     // Nodes 2 & 3: join (no initialize).
@@ -89,7 +89,7 @@ async fn three_node_quorum_survives_leader_kill() {
     {
         let pb = pb.clone();
         let reg = reg_b.clone();
-        tokio::spawn(async move { serve_node_rpc(&pb, None, reg).await; });
+        tokio::spawn(async move { serve_node_rpc(&pb, None, reg, new_stream_registry()).await; });
     }
 
     let raft_c = QuorumRaft::join_group(3, QuorumFactory { queue: queue.clone() })
@@ -100,7 +100,7 @@ async fn three_node_quorum_survives_leader_kill() {
     {
         let pc = pc.clone();
         let reg = reg_c.clone();
-        tokio::spawn(async move { serve_node_rpc(&pc, None, reg).await; });
+        tokio::spawn(async move { serve_node_rpc(&pc, None, reg, new_stream_registry()).await; });
     }
 
     // Wait for node 1 to lead the 3-member group.

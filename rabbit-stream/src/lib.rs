@@ -10,4 +10,5 @@ pub mod state;
 pub mod storage;
 pub mod types;
 
+pub use raft_node::StreamRaft;
 pub use types::*;
