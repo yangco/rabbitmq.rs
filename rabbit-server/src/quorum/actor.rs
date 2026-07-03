@@ -7,7 +7,7 @@
 //! accounting; this actor owns the consumer registry, prefetch gating, and
 //! frame emission.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use amqp_codec::generated::{AmqpMethod, BasicProperties};
 use amqp_codec::ContentMessage;
@@ -22,6 +22,9 @@ use crate::quorum::config_from_policy;
 /// Max priority the quorum SM supports (rabbit_quorum_queue::types::MAX_PRIORITY).
 const QQ_MAX_PRIORITY: u8 = rabbit_quorum_queue::types::MAX_PRIORITY;
 const DEFAULT_PRIORITY: u8 = rabbit_quorum_queue::types::DEFAULT_PRIORITY;
+/// Transient (non-durable) messages get IDs from this range upward, so Ack/Nack
+/// can distinguish them from raft-backed durable IDs (which start at 1).
+const TRANSIENT_ID_BASE: u64 = 1u64 << 60;
 
 /// Startup arguments for a `QuorumQueue` actor.
 pub struct QuorumQueueArgs {
@@ -61,6 +64,10 @@ pub struct QuorumQueueState {
     /// Per-actor enqueue sequence; the SM dedups by (enqueuer, seq), so this
     /// must be monotonic across the actor's lifetime.
     pub next_enq_seq: u64,
+    /// In-memory transient messages (delivery_mode != 2). Bypass raft entirely;
+    /// delivered to consumers but not replicated/persisted. Lost on restart.
+    pub transient: VecDeque<rabbit_quorum_queue::types::Msg>,
+    pub next_transient_id: u64,
     pub node_id: u64,
     pub name: String,
     pub policy: QueuePolicy,
@@ -95,6 +102,47 @@ impl QuorumQueue {
         if state.consumers.is_empty() {
             return;
         }
+        // Transient-first delivery: drain in-memory transient messages before
+        // touching the raft-backed durable store. They're FIFO (not priority-
+        // sorted); a known MVP limitation.
+        while !state.transient.is_empty() {
+            let n = state.consumers.len();
+            let mut picked: Option<usize> = None;
+            for off in 0..n {
+                let idx = (state.next_consumer + off) % n;
+                if Self::consumer_eligible(state, &state.consumers[idx]) {
+                    picked = Some(idx);
+                    state.next_consumer = idx + 1;
+                    break;
+                }
+            }
+            let Some(idx) = picked else { break };
+            let consumer = state.consumers[idx].clone();
+            let msg = state.transient.pop_front().unwrap();
+            let props = {
+                let mut cursor = &msg.properties[..];
+                BasicProperties::decode(&mut cursor).unwrap_or_default()
+            };
+            let message = ContentMessage { properties: props, body: msg.body };
+            let ctag = consumer.consumer_tag.clone();
+            let no_ack = consumer.no_ack;
+            let deliver = ChannelMessage::Deliver {
+                consumer_tag: ctag.clone(),
+                msg_id: msg.id,
+                no_ack,
+                queue: state.myself.clone(),
+                exchange: msg.exchange,
+                routing_key: msg.routing_key,
+                message,
+                redelivered: msg.delivery_count > 0,
+            };
+            if !no_ack {
+                *state.consumer_unacked.entry(ctag.clone()).or_insert(0) += 1;
+                state.unacked.insert(msg.id, ctag);
+            }
+            let _ = consumer.channel.send_message(deliver);
+        }
+        // Durable delivery loop (raft-backed, unchanged).
         loop {
             // Snapshot the round-robin pick so we don't borrow state across an
             // await point (the raft submit is async). Re-checks eligibility each
@@ -414,6 +462,8 @@ impl Actor for QuorumQueue {
             get_unacked: HashSet::new(),
             next_consumer_id: 1,
             next_enq_seq: 1,
+            transient: VecDeque::new(),
+            next_transient_id: TRANSIENT_ID_BASE,
             node_id: args.node_id,
             name: args.name,
             policy: args.policy,
@@ -448,7 +498,7 @@ impl Actor for QuorumQueue {
                     s.parse::<u64>().ok().map(|ttl| now_ms().saturating_add(ttl))
                 });
                 let msg_in = rabbit_quorum_queue::types::Msg {
-                    id: 0, // SM assigns on apply
+                    id: 0, // SM assigns on apply (durable) or TRANSIENT_ID_BASE+ (transient)
                     priority,
                     body: message.body.clone(),
                     properties: pbuf.into(),
@@ -457,31 +507,40 @@ impl Actor for QuorumQueue {
                     exchange: exchange.clone(),
                     routing_key: routing_key.clone(),
                 };
-                let seq = state.next_enq_seq;
-                state.next_enq_seq += 1;
-                let enqueuer = state.node_id;
-                match state
-                    .raft
-                    .submit(rabbit_quorum_queue::QuorumCommand::Enqueue {
-                        enqueuer,
-                        seq,
-                        msg: msg_in,
-                    })
-                    .await
-                {
-                    // Publisher confirm: emit after raft apply (the SM has
-                    // accepted + replicated the entry). Mirrors the classic
-                    // queue's post-append confirm. Covers Ok (and the
-                    // Duplicate/OutOfSequence dedup paths — same outcome: the
-                    // SM has seen this seq before, which can't happen here
-                    // because next_enq_seq is actor-local monotonic).
-                    Ok(_) => {
-                        if let Some((chan, seqn)) = confirm {
-                            let _ = chan.send_message(ChannelMessage::Confirmed(seqn));
-                        }
+                // delivery_mode=2 or unset → durable (raft-replicated).
+                // delivery_mode explicitly set to a non-2 value → transient
+                // (in-memory only, bypass raft — lower latency, lost on restart).
+                let is_transient = matches!(message.properties.delivery_mode, Some(dm) if dm != 2);
+                if is_transient {
+                    let mut msg = msg_in;
+                    msg.id = state.next_transient_id;
+                    state.next_transient_id += 1;
+                    state.transient.push_back(msg);
+                    // Confirm immediately (no raft round-trip).
+                    if let Some((chan, seqn)) = confirm {
+                        let _ = chan.send_message(ChannelMessage::Confirmed(seqn));
                     }
-                    Err(e) => {
-                        warn!(error = %e, "quorum Enqueue submit failed");
+                } else {
+                    let seq = state.next_enq_seq;
+                    state.next_enq_seq += 1;
+                    let enqueuer = state.node_id;
+                    match state
+                        .raft
+                        .submit(rabbit_quorum_queue::QuorumCommand::Enqueue {
+                            enqueuer,
+                            seq,
+                            msg: msg_in,
+                        })
+                        .await
+                    {
+                        Ok(_) => {
+                            if let Some((chan, seqn)) = confirm {
+                                let _ = chan.send_message(ChannelMessage::Confirmed(seqn));
+                            }
+                        }
+                        Err(e) => {
+                            warn!(error = %e, "quorum Enqueue submit failed");
+                        }
                     }
                 }
                 Self::pump_deliveries(state).await;
@@ -577,26 +636,27 @@ impl Actor for QuorumQueue {
             }
             QueueMessage::Ack(msg_id) => {
                 // Resolve the owning consumer's raft id, release local prefetch
-                // credit, then settle in the SM. The SM's Settle removes the
-                // msg from checked_out so its credit accounting stays correct.
+                // credit, then settle in the SM. Transient messages (ID >=
+                // TRANSIENT_ID_BASE) skip the raft Settle — they're in-memory only.
                 if let Some(tag) = state.unacked.remove(&msg_id) {
                     if let Some(v) = state.consumer_unacked.get_mut(&tag) {
                         *v = v.saturating_sub(1);
                     }
-                    if let Some(&raft_id) = state.raft_consumer_id.get(&tag) {
-                        if let Err(e) = state
-                            .raft
-                            .submit(rabbit_quorum_queue::QuorumCommand::Settle {
-                                consumer: raft_id,
-                                msg_ids: vec![msg_id],
-                            })
-                            .await
-                        {
-                            warn!(error = %e, "quorum Settle submit failed");
+                    if msg_id < TRANSIENT_ID_BASE {
+                        if let Some(&raft_id) = state.raft_consumer_id.get(&tag) {
+                            if let Err(e) = state
+                                .raft
+                                .submit(rabbit_quorum_queue::QuorumCommand::Settle {
+                                    consumer: raft_id,
+                                    msg_ids: vec![msg_id],
+                                })
+                                .await
+                            {
+                                warn!(error = %e, "quorum Settle submit failed");
+                            }
                         }
                     }
-                } else if state.get_unacked.remove(&msg_id) {
-                    // basic.get (no_ack=false) path: settle under the reserved id.
+                } else if state.get_unacked.remove(&msg_id) && msg_id < TRANSIENT_ID_BASE {
                     if let Err(e) = state
                         .raft
                         .submit(rabbit_quorum_queue::QuorumCommand::Settle {
@@ -615,32 +675,28 @@ impl Actor for QuorumQueue {
                     if let Some(v) = state.consumer_unacked.get_mut(&tag) {
                         *v = v.saturating_sub(1);
                     }
-                    if let Some(&raft_id) = state.raft_consumer_id.get(&tag) {
-                        let cmd = if requeue {
-                            rabbit_quorum_queue::QuorumCommand::Return {
-                                consumer: raft_id,
-                                msg_ids: vec![msg_id],
+                    if msg_id < TRANSIENT_ID_BASE {
+                        if let Some(&raft_id) = state.raft_consumer_id.get(&tag) {
+                            let cmd = if requeue {
+                                rabbit_quorum_queue::QuorumCommand::Return {
+                                    consumer: raft_id,
+                                    msg_ids: vec![msg_id],
+                                }
+                            } else {
+                                rabbit_quorum_queue::QuorumCommand::Discard {
+                                    consumer: raft_id,
+                                    msg_ids: vec![msg_id],
+                                }
+                            };
+                            match state.raft.submit(cmd).await {
+                                Ok(rabbit_quorum_queue::ApplyOutcome::DeadLettered { .. }) => {}
+                                Err(e) => warn!(error = %e, "quorum nack submit failed"),
+                                _ => {}
                             }
-                        } else {
-                            rabbit_quorum_queue::QuorumCommand::Discard {
-                                consumer: raft_id,
-                                msg_ids: vec![msg_id],
-                            }
-                        };
-                        match state.raft.submit(cmd).await {
-                            Ok(rabbit_quorum_queue::ApplyOutcome::DeadLettered { .. }) => {
-                                // SM already pushed to its dead_letter vec; we
-                                // don't drain here (no async borrow of state).
-                                // The DLX route fires from SM-internal expiry
-                                // paths; for nack-driven discards the msg is
-                                // simply settled out of checked_out.
-                            }
-                            Err(e) => warn!(error = %e, "quorum nack submit failed"),
-                            _ => {}
                         }
                     }
-                } else if state.get_unacked.remove(&msg_id) {
-                    // basic.get (no_ack=false) path.
+                    // Transient messages: dropped on nack (no raft path).
+                } else if state.get_unacked.remove(&msg_id) && msg_id < TRANSIENT_ID_BASE {
                     let cmd = if requeue {
                         rabbit_quorum_queue::QuorumCommand::Return {
                             consumer: rabbit_quorum_queue::state::CONSUMER_ID_GET,

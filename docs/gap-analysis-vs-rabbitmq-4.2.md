@@ -41,7 +41,7 @@
 |---|---|---|
 | 消费者确认（手动/自动） | ✅ | Settle/Return/Discard；basic.get 走保留 `CONSUMER_ID_GET`。`quorum/actor.rs`、`state.rs` |
 | 发布者确认 | ✅ | confirm.select + 每发布 raft apply 后 basic.ack。`channel.rs` |
-| 持久化队列与消息 | 🟡 | 全部消息 raft 复制 + 落盘；**无 transient/非持久选项**（quorum 唯一，delivery_mode 被忽略——所有消息都存活） |
+| 持久化队列与消息 | ✅ | `delivery_mode=2` 或未设置 → raft 复制 + 落盘（durable）；`delivery_mode` 显式设为非 2 → 内存 transient（不经 raft、不持久、重启丢失），确认即时返回（低延迟）。Ack/Nack 跳过 raft（transient 消息无 SM 记录） |
 | 死信（DLX） | ✅ | `x-dead-letter-exchange/routing-key`；reason：expired/rejected/delivery_limit；带 `x-death` 头。`queue_policy.rs` 解析 + `actor.rs::drain_dead_letters` |
 | 延迟重试递增退避 | 🟡 | 只有 `delivery_limit` 硬丢弃；**无 backoff/退避计时**（requeue 立即到队尾） |
 | 消费者超时（x-consumer-timeout） | ❌ | 无（未确认消息的可配置超时） |
