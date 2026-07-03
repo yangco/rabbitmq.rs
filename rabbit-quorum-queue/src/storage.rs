@@ -60,15 +60,41 @@ struct QuorumSnapshotData {
 #[derive(Clone)]
 pub struct QuorumSnapshotBuilder {
     snapshot: Option<Snapshot<QuorumTypeConfig>>,
+    inner: Arc<tokio::sync::RwLock<QuorumStoreInner>>,
 }
 
 impl RaftSnapshotBuilder<QuorumTypeConfig> for QuorumSnapshotBuilder {
     async fn build_snapshot(&mut self) -> Result<Snapshot<QuorumTypeConfig>, StorageError<NodeId>> {
         match &self.snapshot {
             Some(s) => Ok(s.clone()),
-            None => Err(StorageError::from(StorageIOError::read_state_machine(
-                any_error("no snapshot available"),
-            ))),
+            None => {
+                // No cached snapshot — build one from the current SM state.
+                // This is the fast-recovery path: openraft triggers snapshot
+                // building for log compaction; without this, recovery replays
+                // the entire log (slow for long-lived queues).
+                let inner = self.inner.read().await;
+                let data = QuorumSnapshotData {
+                    sm: inner.sm.clone(),
+                    last_applied: inner.last_applied,
+                    last_membership: inner.last_membership.clone(),
+                };
+                let bytes = serde_json::to_vec(&data).map_err(|e| {
+                    StorageError::from(StorageIOError::write_snapshot(
+                        None,
+                        any_error(&e.to_string()),
+                    ))
+                })?;
+                let meta = SnapshotMeta {
+                    last_log_id: inner.last_applied,
+                    last_membership: inner.last_membership.clone(),
+                    snapshot_id: Default::default(),
+                };
+                let snap = Snapshot {
+                    meta,
+                    snapshot: Box::new(std::io::Cursor::new(bytes)),
+                };
+                Ok(snap)
+            }
         }
     }
 }
@@ -382,6 +408,7 @@ impl RaftStateMachine<QuorumTypeConfig> for QuorumStore {
         let inner = self.inner.read().await;
         QuorumSnapshotBuilder {
             snapshot: inner.snapshot.clone(),
+            inner: self.inner.clone(),
         }
     }
 

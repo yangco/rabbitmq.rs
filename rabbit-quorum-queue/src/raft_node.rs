@@ -95,6 +95,11 @@ impl QuorumRaft {
                 heartbeat_interval: 500,
                 election_timeout_min: 1500,
                 election_timeout_max: 3000,
+                // Snapshot throttling: build a snapshot every 1000 committed
+                // log entries since the last one. This caps log growth + speeds
+                // up follower recovery (InstallSnapshot instead of replaying
+                // thousands of entries). 对位: RabbitMQ snapshot throttling.
+                snapshot_policy: openraft::SnapshotPolicy::LogsSinceLast(1000),
                 ..Default::default()
             }
             .validate()?,

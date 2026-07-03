@@ -45,7 +45,7 @@
 | 死信（DLX） | ✅ | `x-dead-letter-exchange/routing-key`；reason：expired/rejected/delivery_limit；带 `x-death` 头。`queue_policy.rs` 解析 + `actor.rs::drain_dead_letters` |
 | 延迟重试递增退避 | ✅ | `delivery_backoff_ms` 配置：nack requeue 后消息进入 held_back 区，指数退避（initial × 2^retry，上限 2^10）后自动释放回 active buckets；ExpireAndDrain tick + Deliver + Return 都触发 release_held_back |
 | 消费者超时（x-consumer-timeout） | ✅ | `consumer_timeout_ms` 配置：checked_out 消息超过 N ms 未 ack → ExpireAndDrain tick 检测 → requeue（或 delivery_limit 触发 DLX）。`Msg.checked_out_at` 记录 checkout 时间戳 |
-| 恢复快照 + 快照节流 | 🟡 | openraft 快照构建/安装有（`QuorumStore::take_snapshot`/`build_snapshot`/`install_snapshot`）；**无节流**（恢复速度未优化） |
+| 恢复快照 + 快照节流 | ✅ | `QuorumSnapshotBuilder.build_snapshot()` 从当前 SM 状态实时构建快照（不再返回 cached-or-error）；openraft `SnapshotPolicy::LogsSinceLast(1000)` 每 1000 条提交后自动触发快照构建——日志压缩 + follower 快速恢复（InstallSnapshot 代替全量回放） |
 
 ## 5. 高可用与集群
 
