@@ -97,8 +97,9 @@ impl Actor for ConnectionReader {
     ) -> Result<Self::State, ActorProcessingErr> {
         // Spawn the read loop. It owns the read half and feeds messages back.
         let read_ref = myself.clone();
+        let broker_clone = args.broker.clone();
         tokio::spawn(async move {
-            run_read_loop(args.read_half, read_ref).await;
+            run_read_loop(args.read_half, read_ref, broker_clone).await;
         });
         Ok(ReaderState {
             writer: args.writer,
@@ -577,7 +578,11 @@ async fn send_close_with_method(
 
 /// Owns the read half: reads the protocol header then frames, feeding the
 /// reader actor. 对位: rabbit_reader.erl recvloop / mainloop.
-async fn run_read_loop(mut read_half: OwnedReadHalf, reader: ActorRef<ReaderMessage>) {
+async fn run_read_loop(
+    mut read_half: OwnedReadHalf,
+    reader: ActorRef<ReaderMessage>,
+    broker: crate::broker::SharedBroker,
+) {
     // Phase 1: 8-byte protocol header.
     let mut hdr = [0u8; 8];
     if read_half.read_exact(&mut hdr).await.is_err() {
@@ -593,7 +598,7 @@ async fn run_read_loop(mut read_half: OwnedReadHalf, reader: ActorRef<ReaderMess
             return;
         }
         tracing::info!("AMQP 1.0 protocol header detected; switching to AMQP 1.0 mode");
-        crate::amqp10::run_amqp10_read_loop(read_half, reader.clone()).await;
+        crate::amqp10::run_amqp10_read_loop(read_half, reader.clone(), broker).await;
         return;
     }
     // AMQP 0-9-1: check if enabled.

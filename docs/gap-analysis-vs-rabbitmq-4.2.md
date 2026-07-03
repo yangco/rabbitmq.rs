@@ -13,7 +13,7 @@
 | 能力 | 状态 | 说明 / 证据 |
 |---|---|---|
 | AMQP 0-9-1 | ✅ | 完整 codec（codegen 自 RabbitMQ JSON spec）+ 握手状态机 + 全方法派发。`amqp-codec/`、`rabbit-server/src/connection/reader.rs`、`rabbit-server/src/channel.rs` |
-| AMQP 1.0 | 🟡 | codec 在（`amqp10-codec/`，frame/performative/types），broker 有监听但**只记日志不入队**（`amqp10/mod.rs` 的 Transfer 分支仅 log），无出站投递、无 modified outcome、credit 字段存而不用 |
+| AMQP 1.0 | 🟡 | codec 完整（frame/performative/types + `DeliveryState` enum + typed encode helpers）；broker 有完整握手（Open/Begin/Attach/Detach/End/Close）；**publish** (Transfer→extract body→route to quorum queue→Disposition(Accepted)) + **consume** (Attach(receiver)→auto-declare queue→spawn Amqp10Bridge actor→register consumer→Transfer out) + **settlement** (Disposition→Ack/Nack) 全功能。**缺：** AMQP 1.0 message section 完整解析（header/properties/amqp-value → 仅 Data/AmqpValue body 提取）、credit-based flow control 主动驱动、filter expressions、per-frame session window tracking |
 | AMQP 1.0 over WebSocket | ❌ | 全仓库无 websocket/tungstenite 依赖 |
 | MQTT（3.1.1 / v5） | ❌ | 无 codec、无监听（仅文档提及） |
 | STOMP | ❌ | 无 codec、无监听 |

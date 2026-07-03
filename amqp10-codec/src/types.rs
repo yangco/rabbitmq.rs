@@ -74,6 +74,24 @@ impl Value {
             _ => None,
         }
     }
+    pub fn as_list(&self) -> Option<&[Value]> {
+        match self {
+            Value::List(items) => Some(items),
+            _ => None,
+        }
+    }
+    pub fn as_described(&self) -> Option<(&Value, &Value)> {
+        match self {
+            Value::Described(desc, val) => Some((desc, val)),
+            _ => None,
+        }
+    }
+    pub fn as_map(&self) -> Option<&[(Value, Value)]> {
+        match self {
+            Value::Map(entries) => Some(entries),
+            _ => None,
+        }
+    }
 }
 
 // ── Encoding ─────────────────────────────────────────────────────────────────

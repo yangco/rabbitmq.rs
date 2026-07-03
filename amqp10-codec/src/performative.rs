@@ -10,13 +10,10 @@ pub mod desc {
     // Connection
     pub const OPEN: u64 = 0x10;
     pub const BEGIN: u64 = 0x11;
-    pub const PIPELINE: u64 = 0x12;
     pub const CLOSE: u64 = 0x18;
     pub const END: u64 = 0x17;
-    // Session
-    // (begin/end are on connection channel)
     // Link
-    pub const ATTACH: u64 = 0x12; // Note: same code used in different contexts
+    pub const ATTACH: u64 = 0x12;
     pub const FLOW: u64 = 0x13;
     pub const TRANSFER: u64 = 0x14;
     pub const DISPOSITION: u64 = 0x15;
@@ -27,6 +24,11 @@ pub mod desc {
     pub const SASL_CHALLENGE: u64 = 0x42;
     pub const SASL_RESPONSE: u64 = 0x43;
     pub const SASL_OUTCOME: u64 = 0x44;
+    // Delivery state (outcomes) — AMQP 1.0 §2.6.16-19
+    pub const ACCEPTED: u64 = 0x24;
+    pub const REJECTED: u64 = 0x25;
+    pub const RELEASED: u64 = 0x26;
+    pub const MODIFIED: u64 = 0x27;
 }
 
 /// Performative types decoded from a frame body.
@@ -223,6 +225,197 @@ pub fn encode_performative(descriptor: u64, fields: &[Value], buf: &mut Vec<u8>)
         Box::new(Value::List(fields.to_vec())),
     );
     encode(&value, buf);
+}
+
+// ── Delivery state (outcomes) — AMQP 1.0 §2.6.16-19 ───────────────────────
+
+/// Delivery outcome for Disposition. Used by the broker to tell the client
+/// the final state of a delivery (Accepted/Rejected/Released/Modified).
+#[derive(Debug, Clone, PartialEq)]
+pub enum DeliveryState {
+    Accepted,
+    Rejected { error_description: Option<String> },
+    Released,
+    Modified { delivery_failed: bool, undeliverable_here: bool },
+}
+
+impl DeliveryState {
+    /// Encode to an AMQP 1.0 described value.
+    pub fn encode_value(&self) -> Value {
+        match self {
+            DeliveryState::Accepted => Value::Described(
+                Box::new(Value::Ulong(desc::ACCEPTED)),
+                Box::new(Value::List(vec![])),
+            ),
+            DeliveryState::Rejected { error_description } => {
+                let fields = match error_description {
+                    Some(desc) => vec![Value::Described(
+                        Box::new(Value::Ulong(0x1d)), // error: symbol+description
+                        Box::new(Value::List(vec![
+                            Value::Symbol("amqp:internal-error".into()),
+                            Value::Str(desc.clone()),
+                        ])),
+                    )],
+                    None => vec![],
+                };
+                Value::Described(
+                    Box::new(Value::Ulong(desc::REJECTED)),
+                    Box::new(Value::List(fields)),
+                )
+            }
+            DeliveryState::Released => Value::Described(
+                Box::new(Value::Ulong(desc::RELEASED)),
+                Box::new(Value::List(vec![])),
+            ),
+            DeliveryState::Modified { delivery_failed, undeliverable_here } => Value::Described(
+                Box::new(Value::Ulong(desc::MODIFIED)),
+                Box::new(Value::List(vec![
+                    Value::Bool(*delivery_failed),
+                    Value::Bool(*undeliverable_here),
+                ])),
+            ),
+        }
+    }
+
+    /// Try to decode from a described value.
+    pub fn decode_from(value: &Value) -> Option<Self> {
+        let (desc_val, inner) = value.as_described()?;
+        let code = desc_val.as_ulong()?;
+        let fields = inner.as_list()?;
+        match code {
+            desc::ACCEPTED => Some(DeliveryState::Accepted),
+            desc::RELEASED => Some(DeliveryState::Released),
+            desc::REJECTED => Some(DeliveryState::Rejected {
+                error_description: fields.first().and_then(|e| {
+                    e.as_described().and_then(|(_, v)| v.as_list()).and_then(|l| {
+                        l.get(1).and_then(|d| d.as_str().map(String::from))
+                    })
+                }),
+            }),
+            desc::MODIFIED => Some(DeliveryState::Modified {
+                delivery_failed: fields.first().and_then(|v| v.as_bool()).unwrap_or(false),
+                undeliverable_here: fields.get(1).and_then(|v| v.as_bool()).unwrap_or(false),
+            }),
+            _ => None,
+        }
+    }
+}
+
+// ── Typed encode helpers for outbound performatives ────────────────────────
+
+/// Encode a Transfer performative + append payload as the message body.
+/// `settled=true` means pre-settled (no Disposition expected back).
+pub fn encode_transfer_frame(
+    channel: u16,
+    handle: u32,
+    delivery_id: u32,
+    delivery_tag: &[u8],
+    payload: &[u8],
+    settled: bool,
+    message_format: u32,
+) -> Vec<u8> {
+    // Transfer fields: handle, delivery_id, delivery_tag, message_format, settled
+    let mut perf_body = Vec::new();
+    encode_performative(desc::TRANSFER, &[
+        Value::Uint(handle),
+        Value::Uint(delivery_id),
+        Value::Binary(delivery_tag.to_vec()),
+        Value::Uint(message_format),
+        Value::Bool(settled),
+    ], &mut perf_body);
+    // The payload is appended directly after the performative body.
+    perf_body.extend_from_slice(payload);
+    let mut frame = Vec::new();
+    crate::frame::encode_frame(crate::frame::TYPE_AMQP, channel, &perf_body, &mut frame);
+    frame
+}
+
+/// Encode a Disposition performative.
+pub fn encode_disposition_frame(
+    channel: u16,
+    role_is_receiver: bool, // true = broker telling client about its deliveries
+    first: u32,
+    last: Option<u32>,
+    settled: bool,
+    state: Option<&DeliveryState>,
+) -> Vec<u8> {
+    let state_val = state.map(|s| vec![s.encode_value()]).unwrap_or_default();
+    let mut fields = vec![
+        Value::Bool(role_is_receiver),
+        Value::Uint(first),
+    ];
+    if let Some(l) = last {
+        fields.push(Value::Uint(l));
+    }
+    // state field is at index 4 in the Disposition layout.
+    // Pad with Null for missing fields up to the state slot.
+    while fields.len() < 4 {
+        fields.push(Value::Null);
+    }
+    fields.push(Value::List(state_val));
+    fields.push(Value::Bool(settled));
+    let mut perf_body = Vec::new();
+    encode_performative(desc::DISPOSITION, &fields, &mut perf_body);
+    let mut frame = Vec::new();
+    crate::frame::encode_frame(crate::frame::TYPE_AMQP, channel, &perf_body, &mut frame);
+    frame
+}
+
+/// Encode a Flow performative granting credit.
+pub fn encode_flow_frame(
+    channel: u16,
+    handle: u32,
+    link_credit: u32,
+) -> Vec<u8> {
+    let mut fields = vec![
+        Value::Uint(0),       // next_incoming_id
+        Value::Uint(65535),   // incoming_window
+        Value::Uint(0),       // next_outgoing_id
+        Value::Uint(65535),   // outgoing_window
+        Value::Uint(handle),
+        Value::Uint(link_credit),
+    ];
+    let _ = &mut fields;
+    let mut perf_body = Vec::new();
+    encode_performative(desc::FLOW, &fields, &mut perf_body);
+    let mut frame = Vec::new();
+    crate::frame::encode_frame(crate::frame::TYPE_AMQP, channel, &perf_body, &mut frame);
+    frame
+}
+
+/// Encode an Attach response (broker echoing the client's attach).
+pub fn encode_attach_frame(
+    channel: u16,
+    name: &str,
+    handle: u32,
+    role_is_receiver: bool, // broker's role
+    address: &str,
+) -> Vec<u8> {
+    // Source/Target described values with address.
+    let mk_source = || Value::Described(
+        Box::new(Value::Ulong(0x28)),
+        Box::new(Value::List(vec![Value::Str(address.into())])),
+    );
+    let mk_target = || Value::Described(
+        Box::new(Value::Ulong(0x29)),
+        Box::new(Value::List(vec![Value::Str(address.into())])),
+    );
+    let src = mk_source();
+    let tgt = mk_target();
+    let fields = vec![
+        Value::Str(name.into()),
+        Value::Uint(handle),
+        Value::Bool(role_is_receiver),
+        Value::Null, // snd-settle-mode
+        Value::Null, // rcv-settle-mode
+        src,
+        tgt,
+    ];
+    let mut perf_body = Vec::new();
+    encode_performative(desc::ATTACH, &fields, &mut perf_body);
+    let mut frame = Vec::new();
+    crate::frame::encode_frame(crate::frame::TYPE_AMQP, channel, &perf_body, &mut frame);
+    frame
 }
 
 #[cfg(test)]
