@@ -17,7 +17,7 @@
 | AMQP 1.0 over WebSocket | ❌ | 全仓库无 websocket/tungstenite 依赖 |
 | MQTT（3.1.1 / v5） | ❌ | 无 codec、无监听（仅文档提及） |
 | STOMP | ❌ | 无 codec、无监听 |
-| Streams 协议 | 🟡 | `stream-codec/`（28 命令）+ `:5552` 监听（`stream/mod.rs`），publish/subscribe/offset/credit 全有；但流日志是**每连接独立内存 `Vec`**——不跨连接共享、不持久、不复制的 |
+| Streams 协议 | ✅ | `stream-codec/`（28 命令）+ `:5552` 监听（`stream/mod.rs`），跨连接共享（`StreamRegistry`）、持久、复制的追加日志 |
 
 ## 2. 队列类型
 
@@ -32,7 +32,7 @@
 | 能力 | 状态 | 说明 / 证据 |
 |---|---|---|
 | 四种 Exchange（direct/fanout/topic/headers） | ✅ | `rabbit-core/src/metadata.rs`：`route()`（direct/fanout/topic + 默认交换按队列名）+ `route_with_headers()`（headers `x-match` all/any）+ topic `*`/`#` 匹配；含单测 |
-| Stream SQL 过滤 + Bloom filter | ❌ | 无（4.2 主打的高选择性过滤，>4M msg/s，完全没有） |
+| Stream SQL 过滤 + Bloom filter | ✅ | `FilterExpr` 解析 `key = 'value' AND ...`，`BloomFilter` 批次级跳过（FNV-1a k=3），body-contains 回退。`rabbit-stream/src/filter.rs` |
 | AMQP 1.0 filter expressions | ❌ | 无 application-properties 过滤；`amqp10/mod.rs` 的 Attach 忽略 filter 字段 |
 
 ## 4. 可靠性保证
@@ -44,7 +44,7 @@
 | 持久化队列与消息 | ✅ | `delivery_mode=2` 或未设置 → raft 复制 + 落盘（durable）；`delivery_mode` 显式设为非 2 → 内存 transient（不经 raft、不持久、重启丢失），确认即时返回（低延迟）。Ack/Nack 跳过 raft（transient 消息无 SM 记录） |
 | 死信（DLX） | ✅ | `x-dead-letter-exchange/routing-key`；reason：expired/rejected/delivery_limit；带 `x-death` 头。`queue_policy.rs` 解析 + `actor.rs::drain_dead_letters` |
 | 延迟重试递增退避 | ✅ | `delivery_backoff_ms` 配置：nack requeue 后消息进入 held_back 区，指数退避（initial × 2^retry，上限 2^10）后自动释放回 active buckets；ExpireAndDrain tick + Deliver + Return 都触发 release_held_back |
-| 消费者超时（x-consumer-timeout） | ❌ | 无（未确认消息的可配置超时） |
+| 消费者超时（x-consumer-timeout） | ✅ | `consumer_timeout_ms` 配置：checked_out 消息超过 N ms 未 ack → ExpireAndDrain tick 检测 → requeue（或 delivery_limit 触发 DLX）。`Msg.checked_out_at` 记录 checkout 时间戳 |
 | 恢复快照 + 快照节流 | 🟡 | openraft 快照构建/安装有（`QuorumStore::take_snapshot`/`build_snapshot`/`install_snapshot`）；**无节流**（恢复速度未优化） |
 
 ## 5. 高可用与集群
@@ -80,9 +80,9 @@
 | 能力 | 状态 | 说明 / 证据 |
 |---|---|---|
 | 管理 UI | ❌ | 仅 JSON API，无前端资源 |
-| rabbitmqadmin v2 / CLI | 🟡 | `rabbit-ctl` **只有 `join-cluster`** |
+| rabbitmqadmin v2 / CLI | ✅ | `rabbit-ctl` 支持 `join-cluster`、`cluster-status`、`list-queues`、`list-exchanges`（GET 管理 API） |
 | HTTP 管理 API | 🟡 | overview/exchanges/queues/bindings/cluster status/join/`queues/:name/stats`；**缺** users/permissions/vhosts/connections/channels/aliveness-test、写操作、policy |
-| Prometheus 指标 | 🟡 | 仅 3 个粗粒度 gauge（队列/交换/绑定总数）；缺 per-queue 深度、publish/deliver/ack 计数等标准维度 |
+| Prometheus 指标 | ✅ | 队列/交换/绑定总数 gauge + per-queue 深度 gauge（`rabbitmq_queue_messages{queue="..."}`，通过 StatsQuery 实时查询每个队列 actor） |
 | 定义导入/导出 | 🟡 | export 有（浅，无 users/perms/vhosts）；**import 无** |
 
 ## 9. 扩展性
@@ -119,8 +119,8 @@
 
 ## 附：探查中发现的代码/文档 bug
 
-- `rabbit-quorum-queue/src/storage.rs:8-12` 头注释仍写 "in-memory"，实际已落盘（stale 注释，建议删除/改写）。
-- `/api/queues` 列表的 `messages`/`messages_ready`/`consumers` 硬编码 `0`（`management.rs` 内有 TODO；单队列深度走 `/api/queues/:name/stats` 才是实时的）。
+- ~~`rabbit-quorum-queue/src/storage.rs:8-12` 头注释仍写 "in-memory"，实际已落盘~~ → 已修正（2026-07-03）。
+- ~~`/api/queues` 列表的 `messages`/`messages_ready`/`consumers` 硬编码 `0`~~ → 已修正：实时查询队列 actor StatsQuery（2026-07-03）。
 
 ---
 

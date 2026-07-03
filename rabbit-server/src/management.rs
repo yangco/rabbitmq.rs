@@ -7,6 +7,7 @@ use axum::extract::State;
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::Router;
+use ractor::ActorRef;
 use serde::{Deserialize, Serialize};
 use tracing::info;
 
@@ -121,21 +122,52 @@ async fn list_exchanges(State(broker): State<SharedBroker>) -> impl IntoResponse
 }
 
 async fn list_queues(State(broker): State<SharedBroker>) -> impl IntoResponse {
-    let b = broker.read().unwrap();
-    let queues: Vec<QueueDto> = b
-        .meta
-        .queues
-        .values()
-        .map(|q| QueueDto {
-            name: q.name.clone(),
-            durable: q.durable,
-            exclusive: q.exclusive,
-            auto_delete: q.auto_delete,
-            messages: 0,
-            messages_ready: 0,
-            consumers: 0,
-        })
-        .collect();
+    // Collect metadata + actor refs under the read lock, then drop it before
+    // querying each actor (the std::sync guard can't cross an await).
+    let entries: Vec<(QueueDto, Option<ActorRef<crate::queue::QueueMessage>>)> = {
+        let b = broker.read().unwrap();
+        b.meta
+            .queues
+            .values()
+            .map(|q| {
+                let actor = b.queue_actors.get(&q.name).cloned();
+                (
+                    QueueDto {
+                        name: q.name.clone(),
+                        durable: q.durable,
+                        exclusive: q.exclusive,
+                        auto_delete: q.auto_delete,
+                        messages: 0,
+                        messages_ready: 0,
+                        consumers: 0,
+                    },
+                    actor,
+                )
+            })
+            .collect()
+    };
+    // Query each queue actor for live stats (sequential, best-effort 200ms each).
+    let mut queues = Vec::with_capacity(entries.len());
+    for (mut dto, actor) in entries {
+        if let Some(actor) = actor {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            if actor
+                .send_message(crate::queue::QueueMessage::StatsQuery { reply: tx })
+                .is_ok()
+            {
+                if let Ok(Ok(stats)) = tokio::time::timeout(
+                    std::time::Duration::from_millis(200),
+                    rx,
+                )
+                .await
+                {
+                    dto.messages = stats.len as u32;
+                    dto.messages_ready = stats.len as u32;
+                }
+            }
+        }
+        queues.push(dto);
+    }
     axum::Json(queues)
 }
 
@@ -306,11 +338,21 @@ async fn cluster_join_handler(
 }
 
 async fn metrics(State(broker): State<SharedBroker>) -> impl IntoResponse {
-    let b = broker.read().unwrap();
-    let n_queues = b.meta.queues.len();
-    let n_exchanges = b.meta.exchanges.len();
-    let n_bindings: usize = b.meta.bindings.values().map(|v| v.len()).sum();
-    let body = format!(
+    // Collect under the read lock, then drop before any await.
+    let (n_queues, n_exchanges, n_bindings, queue_actors): (
+        usize, usize, usize, Vec<(String, ActorRef<crate::queue::QueueMessage>)>
+    ) = {
+        let b = broker.read().unwrap();
+        let q_actors = b
+            .meta
+            .queues
+            .values()
+            .filter_map(|q| b.queue_actors.get(&q.name).map(|a| (q.name.clone(), a.clone())))
+            .collect();
+        (b.meta.queues.len(), b.meta.exchanges.len(),
+         b.meta.bindings.values().map(|v| v.len()).sum(), q_actors)
+    };
+    let mut body = format!(
         "# HELP rabbitmq_queues_total Number of queues.\n\
          # TYPE rabbitmq_queues_total gauge\n\
          rabbitmq_queues_total {n_queues}\n\
@@ -319,8 +361,30 @@ async fn metrics(State(broker): State<SharedBroker>) -> impl IntoResponse {
          rabbitmq_exchanges_total {n_exchanges}\n\
          # HELP rabbitmq_bindings_total Number of bindings.\n\
          # TYPE rabbitmq_bindings_total gauge\n\
-         rabbitmq_bindings_total {n_bindings}\n"
+         rabbitmq_bindings_total {n_bindings}\n\
+         # HELP rabbitmq_queue_messages Total messages in each queue.\n\
+         # TYPE rabbitmq_queue_messages gauge\n"
     );
+    // Per-queue depth (best-effort; 200ms timeout each).
+    for (name, actor) in &queue_actors {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        if actor
+            .send_message(crate::queue::QueueMessage::StatsQuery { reply: tx })
+            .is_ok()
+        {
+            if let Ok(Ok(stats)) = tokio::time::timeout(
+                std::time::Duration::from_millis(200),
+                rx,
+            )
+            .await
+            {
+                body.push_str(&format!(
+                    "rabbitmq_queue_messages{{queue=\"{name}\"}} {}\n",
+                    stats.len
+                ));
+            }
+        }
+    }
     (
         [(axum::http::header::CONTENT_TYPE, "text/plain; version=0.0.4")],
         body,

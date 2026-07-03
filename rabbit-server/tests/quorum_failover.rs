@@ -34,6 +34,7 @@ fn msg(id: u64, p: u8) -> Msg {
         properties: Bytes::new(),
         expiry_ts: None,
         delivery_count: 0,
+        checked_out_at: 0,
         exchange: "".into(),
         routing_key: "".into(),
     }

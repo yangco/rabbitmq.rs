@@ -27,6 +27,7 @@ pub(crate) fn config_from_policy(policy: &QueuePolicy) -> rabbit_quorum_queue::Q
         delivery_limit: policy.delivery_limit,
         dlx_exchange: policy.dlx_exchange.clone(),
         dlx_routing_key: policy.dlx_routing_key.clone(),
-        delivery_backoff_ms: None, // disabled by default; host can set via UpdateConfig
+        delivery_backoff_ms: None,
+        consumer_timeout_ms: None,
     }
 }

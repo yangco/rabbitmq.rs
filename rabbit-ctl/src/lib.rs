@@ -23,6 +23,41 @@ pub async fn join_cluster(target: &str, node_id: u64, addr: &str) -> Result<(), 
     }
 }
 
+/// GET a JSON endpoint, return the body string.
+pub async fn http_get_json(target: &str, path: &str) -> Result<String, String> {
+    let mut stream = TcpStream::connect(target)
+        .await
+        .map_err(|e| format!("connect to {target}: {e}"))?;
+    let request = format!(
+        "GET {path} HTTP/1.1\r\nHost: {target}\r\nConnection: close\r\n\r\n"
+    );
+    stream.write_all(request.as_bytes()).await.map_err(|e| format!("write: {e}"))?;
+    stream.flush().await.map_err(|e| format!("flush: {e}"))?;
+    let mut buf = Vec::new();
+    stream.read_to_end(&mut buf).await.map_err(|e| format!("read: {e}"))?;
+    let text = String::from_utf8_lossy(&buf).to_string();
+    // Find the body (after \r\n\r\n).
+    text.split("\r\n\r\n")
+        .nth(1)
+        .map(|body| body.to_string())
+        .ok_or_else(|| "no response body".to_string())
+}
+
+/// Fetch cluster status from the management API.
+pub async fn cluster_status(target: &str) -> Result<String, String> {
+    http_get_json(target, "/api/cluster/status").await
+}
+
+/// Fetch list of queues from the management API.
+pub async fn list_queues(target: &str) -> Result<String, String> {
+    http_get_json(target, "/api/queues").await
+}
+
+/// Fetch list of exchanges from the management API.
+pub async fn list_exchanges(target: &str) -> Result<String, String> {
+    http_get_json(target, "/api/exchanges").await
+}
+
 /// Minimal HTTP/1.1 POST: send a JSON body, return the response status code.
 ///
 /// Hand-rolled (no `reqwest`) since the request is one tiny fixed-shape JSON.

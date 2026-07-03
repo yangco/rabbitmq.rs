@@ -504,6 +504,7 @@ impl Actor for QuorumQueue {
                     properties: pbuf.into(),
                     expiry_ts,
                     delivery_count: 0,
+                    checked_out_at: 0,
                     exchange: exchange.clone(),
                     routing_key: routing_key.clone(),
                 };

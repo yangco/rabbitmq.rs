@@ -201,6 +201,7 @@ impl QuorumStateMachine {
             // returns DeadLetters(vec![]).
             QuorumCommand::ExpireAndDrain => {
                 self.release_held_back(now_ms());
+                self.expire_consumer_timeouts(now_ms());
                 let _ = self.expire_now();
                 let drained = std::mem::take(&mut self.dead_letter);
                 let entries = drained
@@ -264,10 +265,11 @@ impl QuorumStateMachine {
         if cs.credit == 0 {
             return ApplyOutcome::Ok;
         }
-        let Some(msg) = self.buckets.pop() else {
+        let Some(mut msg) = self.buckets.pop() else {
             return ApplyOutcome::Ok;
         };
         cs.credit -= 1;
+        msg.checked_out_at = now_ms();
         // `redelivered` reflects prior failed deliveries (Return). The global
         // invariant is: `delivery_count` increments ONLY inside `Return` —
         // never here. A deliver→return cycle must count exactly once.
@@ -312,6 +314,33 @@ impl QuorumStateMachine {
 
     /// Move held-back messages whose backoff has elapsed back to the active
     /// buckets. Called by `deliver` + `Return` + `ExpireAndDrain` so held-back
+    /// Requeue or dead-letter messages checked out longer than
+    /// `consumer_timeout_ms`. 对位: x-consumer-timeout.
+    fn expire_consumer_timeouts(&mut self, now_ms: u64) {
+        let Some(timeout) = self.config.consumer_timeout_ms else { return; };
+        for (_consumer, co) in self.checked_out.iter_mut() {
+            let expired_ids: Vec<MsgId> = co
+                .iter()
+                .filter(|(_, m)| {
+                    m.checked_out_at > 0 && now_ms.saturating_sub(m.checked_out_at) > timeout
+                })
+                .map(|(id, _)| *id)
+                .collect();
+            for id in expired_ids {
+                if let Some(mut m) = co.remove(&id) {
+                    m.delivery_count += 1;
+                    let limit = self.config.delivery_limit.map(|l| l as u64);
+                    if limit.map(|l| m.delivery_count > l).unwrap_or(false) {
+                        self.dead_letter.push((m, "delivery_limit".into()));
+                    } else {
+                        m.checked_out_at = 0;
+                        self.buckets.requeue_tail(m);
+                    }
+                }
+            }
+        }
+    }
+
     /// messages are released promptly regardless of which command fires.
     /// 对位: RabbitMQ quorum delayed retry release.
     fn release_held_back(&mut self, now_ms: u64) {
@@ -381,6 +410,7 @@ mod tests {
             properties: Default::default(),
             expiry_ts: None,
             delivery_count: 0,
+            checked_out_at: 0,
             exchange: "".into(),
             routing_key: "".into(),
         }

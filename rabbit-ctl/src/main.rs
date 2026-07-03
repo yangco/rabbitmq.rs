@@ -10,14 +10,19 @@ rabbit-ctl — administer a rabbitmq.rs cluster
 
 USAGE:
     rabbit-ctl join-cluster --target <host:port> --node-id <u64> --self-addr <host:port>
+    rabbit-ctl cluster-status --target <host:port>
+    rabbit-ctl list-queues --target <host:port>
+    rabbit-ctl list-exchanges --target <host:port>
 
-  join-cluster   Ask a running broker (--target, its management port, default 15672)
-                 to add this node (--node-id, advertised at cluster address
-                 --self-addr) to its Raft metadata group as a voter.
+  join-cluster      Ask a running broker to add this node to its Raft metadata group.
+  cluster-status    Show the cluster's Raft state, leader, and voters.
+  list-queues       List all queues with live message counts.
+  list-exchanges    List all exchanges.
 
-ENVIRONMENT:
-    Equivalently, a broker started with RABBITMQ_RS_NODE_ID and
-    RABBITMQ_RS_JOIN_TARGET=<target> boots as a joining node automatically.
+OPTIONS:
+  --target <host:port>   Management API address (default 15672).
+  --node-id <u64>        This node's id (join-cluster only).
+  --self-addr <host:port> This node's cluster bind address (join-cluster only).
 ";
 
 struct JoinArgs {
@@ -69,6 +74,35 @@ async fn main() -> ExitCode {
         "join-cluster" => match parse_join(&args[1..]) {
             Ok(j) => rabbit_ctl::join_cluster(&j.target, j.node_id, &j.self_addr).await,
             Err(e) => Err(e),
+        },
+        "cluster-status" | "list-queues" | "list-exchanges" => {
+            let target = args.iter().skip(1).find_map(|a| {
+                if a == "--target" { None } else if a.starts_with("--target=") {
+                    Some(a.trim_start_matches("--target=").to_string())
+                } else { None }
+            }).unwrap_or_else(|| {
+                // Scan for --target <value> pair.
+                let mut t = "127.0.0.1:15672".to_string();
+                let mut i = 1;
+                while i < args.len() {
+                    if args[i] == "--target" && i + 1 < args.len() {
+                        t = args[i + 1].clone();
+                        break;
+                    }
+                    i += 1;
+                }
+                t
+            });
+            let path = match args[0].as_str() {
+                "cluster-status" => "/api/cluster/status",
+                "list-queues" => "/api/queues",
+                "list-exchanges" => "/api/exchanges",
+                _ => unreachable!(),
+            };
+            match rabbit_ctl::http_get_json(&target, path).await {
+                Ok(body) => { println!("{body}"); Ok(()) }
+                Err(e) => Err(e),
+            }
         },
         "--help" | "-h" | "help" => {
             print!("{USAGE}");

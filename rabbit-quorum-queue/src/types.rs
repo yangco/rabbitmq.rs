@@ -23,6 +23,9 @@ pub struct Msg {
     /// Increments only on consumer-side failure (Return), not on leader-change
     /// redelivery. Drives the AMQP `redelivered` flag (`> 0`).
     pub delivery_count: u64,
+    /// Timestamp (ms epoch) when this msg was last checked out (Deliver).
+    /// 0 = never delivered. Used by consumer_timeout_ms.
+    pub checked_out_at: u64,
     /// AMQP exchange the message was published to. Needed by the broker actor
     /// (Phase 4) to build the `Basic.Deliver` frame on checkout. Empty for
     /// the default exchange (published with routing key "").
@@ -50,6 +53,10 @@ pub struct QueueConfig {
     /// redelivery. Doubles on each retry (exponential). None/0 = immediate
     /// requeue (current behavior). Capped at 2^10 × initial.
     pub delivery_backoff_ms: Option<u64>,
+    /// Consumer timeout (ms): messages checked out longer than this are
+    /// requeued/dead-lettered. None = no timeout.
+    /// 对位: x-consumer-timeout.
+    pub consumer_timeout_ms: Option<u64>,
 }
 
 /// Raft command payload. 对位: rabbit_fifo #command{} records.

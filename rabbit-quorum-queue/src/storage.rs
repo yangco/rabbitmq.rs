@@ -1,15 +1,11 @@
 //! openraft 0.9.x v2 `RaftLogStorage` + `RaftStateMachine` for the quorum queue.
 //!
-//! Mirrors `rabbit_cluster::MemStore` (the metadata layer's reference impl) —
-//! same trait shapes, same callback-friendly `append`, same in-memory design.
-//! The only swap is the three config types: `D = QuorumCommand`,
-//! `R = ApplyOutcome`, `Node = BasicNode`.
+//! Mirrors `rabbit_cluster::KhepriStore` (the metadata layer's reference impl) —
+//! same trait shapes, same callback-friendly `append`. Disk-backed: persists
+//! log + SM to `<dir>/store.json` on every mutation (atomic tmp+rename).
+//! `D = QuorumCommand`, `R = ApplyOutcome`, `Node = BasicNode`.
 //!
 //! 对位: deps/rabbit/src/rabbit_quorum_queue.erl ra log/state machine integration.
-//!
-//! Controller deviation from plan: the plan called for disk-backed storage.
-//! This is **in-memory** (consistent with the metadata layer, much lower
-//! risk). Cross-restart durability is deferred to a hardening pass.
 
 // `openraft::StorageError` is a large enum (224+ bytes on this toolchain); we
 // return it from every storage trait method exactly as the openraft v2 API
@@ -481,6 +477,7 @@ mod tests {
             properties: Default::default(),
             expiry_ts: None,
             delivery_count: 0,
+        checked_out_at: 0,
             exchange: "".into(),
             routing_key: "".into(),
         }
