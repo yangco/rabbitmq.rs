@@ -46,6 +46,10 @@ pub struct QueueConfig {
     pub delivery_limit: Option<u32>,    // default 20 if None when max_priority set
     pub dlx_exchange: Option<String>,
     pub dlx_routing_key: Option<String>,
+    /// Initial backoff (ms) before a returned message becomes available for
+    /// redelivery. Doubles on each retry (exponential). None/0 = immediate
+    /// requeue (current behavior). Capped at 2^10 × initial.
+    pub delivery_backoff_ms: Option<u64>,
 }
 
 /// Raft command payload. 对位: rabbit_fifo #command{} records.

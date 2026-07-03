@@ -25,6 +25,10 @@ pub struct QuorumStateMachine {
     pub next_msg_id: MsgId,
     /// Dead-lettered messages the host must route to the DLX. Drained by host.
     pub dead_letter: Vec<(Msg, String)>,
+    /// Messages held back after Return, waiting for their backoff window to
+    /// expire. `(msg, not_before_ms)` — the SM requeues them to the active
+    /// buckets once `now >= not_before_ms`.
+    pub held_back: Vec<(Msg, u64)>,
     /// Whether an `UpdateConfig` has ever been applied. The host uses this to
     /// seed config on first boot without clobbering the persisted config (and
     /// its messages) on restart. Persisted with the SM.
@@ -48,6 +52,7 @@ impl QuorumStateMachine {
             enqueuer_seq: HashMap::new(),
             next_msg_id: 1,
             dead_letter: Vec::new(),
+            held_back: Vec::new(),
             configured: false,
         }
     }
@@ -164,8 +169,20 @@ impl QuorumStateMachine {
                         .or_default()
                         .credit
                         .saturating_add(1);
-                    self.buckets.requeue_tail(m);
+                    // Incrementing backoff: if configured, hold the message until
+                    // its backoff window expires instead of immediately requeuing.
+                    // 对位: RabbitMQ quorum delayed retry.
+                    match self.config.delivery_backoff_ms {
+                        Some(0) | None => self.buckets.requeue_tail(m),
+                        Some(initial) => {
+                            let exp = (m.delivery_count - 1).min(10) as u32;
+                            let delay = initial.saturating_mul(2u64.pow(exp));
+                            self.held_back.push((m, now_ms().saturating_add(delay)));
+                        }
+                    }
                 }
+                // Release any held-back messages whose backoff has expired.
+                self.release_held_back(now_ms());
                 ApplyOutcome::Ok
             }
             QuorumCommand::Discard { consumer, msg_ids } => {
@@ -183,6 +200,7 @@ impl QuorumStateMachine {
             // routes to the DLX. Idempotent: a repeat tick with empty state
             // returns DeadLetters(vec![]).
             QuorumCommand::ExpireAndDrain => {
+                self.release_held_back(now_ms());
                 let _ = self.expire_now();
                 let drained = std::mem::take(&mut self.dead_letter);
                 let entries = drained
@@ -239,6 +257,9 @@ impl QuorumStateMachine {
     /// properties) cloned from the popped msg before insertion. Returns `Ok`
     /// when there is no credit or nothing to deliver.
     fn deliver(&mut self, consumer: ConsumerId) -> ApplyOutcome {
+        // Release any held-back messages whose backoff has expired before
+        // attempting a pop, so they're eligible for this delivery cycle.
+        self.release_held_back(now_ms());
         let cs = self.consumers.entry(consumer).or_default();
         if cs.credit == 0 {
             return ApplyOutcome::Ok;
@@ -287,6 +308,22 @@ impl QuorumStateMachine {
                 self.buckets.requeue_tail(m);
             }
         }
+    }
+
+    /// Move held-back messages whose backoff has elapsed back to the active
+    /// buckets. Called by `deliver` + `Return` + `ExpireAndDrain` so held-back
+    /// messages are released promptly regardless of which command fires.
+    /// 对位: RabbitMQ quorum delayed retry release.
+    fn release_held_back(&mut self, now_ms: u64) {
+        let mut still_held = Vec::new();
+        for (m, not_before) in std::mem::take(&mut self.held_back) {
+            if now_ms >= not_before {
+                self.buckets.requeue_tail(m);
+            } else {
+                still_held.push((m, not_before));
+            }
+        }
+        self.held_back = still_held;
     }
 
     /// Remove every expired message across ALL priority bucket heads.
@@ -675,5 +712,47 @@ mod tests {
                 .unwrap_or(false),
             "delivered msg must land in checked_out"
         );
+    }
+
+    #[test]
+    fn delivery_backoff_holds_then_releases() {
+        // Configure backoff: 1000ms initial, doubling each retry.
+        let config = QueueConfig {
+            max_priority: Some(0),
+            delivery_backoff_ms: Some(1000),
+            ..Default::default()
+        };
+        let mut sm = QuorumStateMachine::new(config);
+        sm.apply(QuorumCommand::Enqueue { enqueuer: 1, seq: 1, msg: msg(1, 0) });
+        sm.apply(QuorumCommand::Checkout { consumer: 1, credit: 5 });
+
+        // Deliver + return → held back for ~1s (first retry backoff).
+        sm.apply(QuorumCommand::Deliver { consumer: 1 });
+        sm.apply(QuorumCommand::Return { consumer: 1, msg_ids: vec![1] });
+        assert_eq!(sm.held_back.len(), 1, "msg held back after first return");
+        assert!(sm.buckets.is_empty(), "not in active buckets during backoff");
+
+        // Immediately trying to deliver → nothing (still held).
+        let o = sm.apply(QuorumCommand::Deliver { consumer: 1 });
+        assert!(matches!(o, ApplyOutcome::Ok), "nothing to deliver during backoff");
+
+        // Simulate time passing: call release_held_back with a far-future
+        // timestamp so the held-back entry's not_before is in the past.
+        sm.release_held_back(u64::MAX);
+        assert!(!sm.buckets.is_empty(), "released to active buckets");
+        let o2 = sm.apply(QuorumCommand::Deliver { consumer: 1 });
+        assert!(matches!(o2, ApplyOutcome::Delivered { msg_id: 1, .. }), "delivered after backoff");
+    }
+
+    #[test]
+    fn no_backoff_when_unset_requeues_immediately() {
+        // delivery_backoff_ms = None → immediate requeue (current behavior).
+        let mut sm = QuorumStateMachine::new(cfg());
+        sm.apply(QuorumCommand::Enqueue { enqueuer: 1, seq: 1, msg: msg(1, 0) });
+        sm.apply(QuorumCommand::Checkout { consumer: 1, credit: 5 });
+        sm.apply(QuorumCommand::Deliver { consumer: 1 });
+        sm.apply(QuorumCommand::Return { consumer: 1, msg_ids: vec![1] });
+        assert!(sm.held_back.is_empty(), "no backoff → not held");
+        assert!(!sm.buckets.is_empty(), "immediately in active buckets");
     }
 }
