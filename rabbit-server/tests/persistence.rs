@@ -8,7 +8,7 @@ use amqp_codec::generated::{
 };
 use bytes::Bytes;
 use rabbit_server::broker::Broker;
-use rabbit_server::node_sup::serve_listener;
+use rabbit_server::node_sup::serve_listener_default;
 use rabbit_server::recovery::recover;
 use rabbit_server::storage::DataDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -45,7 +45,7 @@ async fn spawn_recovered(data_dir: DataDir) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap().to_string();
     tokio::spawn(async move {
-        serve_listener(listener, broker, rabbit_server::auth_store::default_store(), None).await;
+        serve_listener_default(listener, broker, rabbit_server::auth_store::default_store(), None).await;
     });
     addr
 }

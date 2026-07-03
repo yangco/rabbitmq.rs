@@ -49,6 +49,8 @@ pub enum ReaderMessage {
     ConnectionClosed,
     /// No traffic within `2 × heartbeat` (peer presumed dead).
     HeartbeatTimeout,
+    /// `DELETE /api/connections/:name` — force-close from the management API.
+    ForceClose,
 }
 
 /// Inputs to start a connection reader: the read half, the writer's actor ref,
@@ -59,6 +61,12 @@ pub struct ReaderArgs {
     pub broker: crate::broker::SharedBroker,
     pub users: crate::auth_store::SharedUserStore,
     pub raft: Option<rabbit_cluster::Raft>,
+    /// Process-wide connection registry (management API `/api/connections`).
+    pub connections: crate::connection_registry::ConnectionRegistry,
+    /// Process-wide channel registry (management API `/api/channels`).
+    pub channels_reg: crate::connection_registry::ChannelRegistry,
+    pub peer_host: String,
+    pub peer_port: u16,
 }
 
 /// Per-connection mutable state.
@@ -80,6 +88,13 @@ pub struct ReaderState {
     watchdog: Option<HeartbeatWatchdog>,
     /// Task handles for the heartbeat sender + watchdog, aborted on close.
     heartbeat_tasks: Vec<tokio::task::JoinHandle<()>>,
+    /// Process-wide registries (for `/api/connections`, `/api/channels`). The
+    /// connection is registered in `pre_start` and removed in `post_stop`.
+    connections: crate::connection_registry::ConnectionRegistry,
+    channels_reg: crate::connection_registry::ChannelRegistry,
+    /// This connection's allocated id + human-readable name.
+    conn_id: u64,
+    conn_name: String,
 }
 
 /// Connection reader actor. 对位: rabbit_reader process.
@@ -95,6 +110,36 @@ impl Actor for ConnectionReader {
         myself: ActorRef<Self::Msg>,
         args: ReaderArgs,
     ) -> Result<Self::State, ActorProcessingErr> {
+        // Allocate a connection id + register in the process-wide registry so
+        // `/api/connections` can see this connection. 对位: rabbit_reader
+        // tracking the connection process.
+        let conn_id = crate::connection_registry::next_conn_id();
+        let conn_name = format!("{}:{}", args.peer_host, args.peer_port);
+        // Force-close hook for `DELETE /api/connections/:name`. Captures the
+        // reader's own actor ref; the registry treats it as an opaque closure
+        // (no `ReaderMessage` type leak → no import cycle).
+        let close_reader = myself.clone();
+        let close_hook: std::sync::Arc<dyn Fn() + Send + Sync> =
+            std::sync::Arc::new(move || {
+                let _ = close_reader.send_message(ReaderMessage::ForceClose);
+            });
+        crate::connection_registry::register_connection(
+            &args.connections,
+            crate::connection_registry::ConnInfo {
+                id: conn_id,
+                name: conn_name.clone(),
+                user: None,
+                vhost: "/".to_string(),
+                peer_host: args.peer_host.clone(),
+                peer_port: args.peer_port,
+                channels: 0,
+                started_at_ms: std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0),
+                close: Some(close_hook),
+            },
+        );
         // Spawn the read loop. It owns the read half and feeds messages back.
         let read_ref = myself.clone();
         let broker_clone = args.broker.clone();
@@ -114,7 +159,24 @@ impl Actor for ConnectionReader {
             channels: HashMap::new(),
             watchdog: None,
             heartbeat_tasks: Vec::new(),
+            connections: args.connections,
+            channels_reg: args.channels_reg,
+            conn_id,
+            conn_name,
         })
+    }
+
+    async fn post_stop(
+        &self,
+        _myself: ActorRef<Self::Msg>,
+        state: &mut Self::State,
+    ) -> Result<(), ActorProcessingErr> {
+        // Tear down the registration so `/api/connections` doesn't list a dead
+        // connection. Channels were already removed by `begin_close` in the
+        // normal path; this covers the post_stop-only paths too.
+        crate::connection_registry::remove_channels_for_conn(&state.channels_reg, state.conn_id);
+        crate::connection_registry::unregister_connection(&state.connections, state.conn_id);
+        Ok(())
     }
 
     async fn handle(
@@ -155,7 +217,8 @@ impl Actor for ConnectionReader {
                     bytes::BytesMut::from(&raw_frame[..])
                 ));
             }
-            ReaderMessage::ConnectionClosed | ReaderMessage::HeartbeatTimeout => {
+            ReaderMessage::ConnectionClosed | ReaderMessage::HeartbeatTimeout
+            | ReaderMessage::ForceClose => {
                 begin_close(&myself, state);
             }
         }
@@ -451,6 +514,14 @@ impl ConnectionReader {
             (ConnectionState::Opening, AmqpMethod::ConnectionOpen(args)) => {
                 // P1 accepts any vhost; real vhost access control is P2.
                 info!(vhost = %args.virtual_host, "connection open");
+                // Record the authenticated user + chosen vhost on the connection
+                // for `/api/connections`. 对位: rabbit_reader setting vhost.
+                crate::connection_registry::set_connection_open(
+                    &state.connections,
+                    state.conn_id,
+                    state.username.clone(),
+                    args.virtual_host.clone(),
+                );
                 let open_ok = Frame::Method {
                     channel: 0,
                     method: AmqpMethod::ConnectionOpenOk(ConnectionOpenOkArgs {
@@ -510,6 +581,21 @@ impl ConnectionReader {
             )
             .await?;
             state.channels.insert(channel, r.clone());
+            // Register the channel for `/api/channels` + bump the connection's
+            // live channel count. 对位: rabbit_channel tracking.
+            let chan_id = format!("{}:{channel}", state.conn_id);
+            crate::connection_registry::register_channel(
+                &state.channels_reg,
+                crate::connection_registry::ChannelInfo {
+                    id: chan_id,
+                    connection: state.conn_name.clone(),
+                    number: channel,
+                    user: state.username.clone(),
+                    vhost: "/".to_string(),
+                    state: "running".to_string(),
+                },
+            );
+            crate::connection_registry::bump_channels(&state.connections, state.conn_id, 1);
             r
         };
         let _ = ch_ref.send_message(ChannelMessage::MethodFrame(method));
@@ -530,6 +616,9 @@ fn begin_close(myself: &ActorRef<ReaderMessage>, state: &mut ReaderState) {
     for (_, ch) in state.channels.drain() {
         let _ = ch.send_message(ChannelMessage::Close);
     }
+    // Drop this connection's channels from the registry now (post_stop will
+    // also cover the connection itself + any stragglers).
+    crate::connection_registry::remove_channels_for_conn(&state.channels_reg, state.conn_id);
     for h in state.heartbeat_tasks.drain(..) {
         h.abort();
     }
@@ -734,6 +823,10 @@ mod tests {
                 broker: crate::broker::Broker::shared(),
                 users: crate::auth_store::default_store(),
                 raft: None,
+                connections: crate::connection_registry::new_connection_registry(),
+                channels_reg: crate::connection_registry::new_channel_registry(),
+                peer_host: "127.0.0.1".to_string(),
+                peer_port: 0,
             },
         )
         .await

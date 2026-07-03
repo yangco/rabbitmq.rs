@@ -13,7 +13,7 @@ use rabbitmq_common::ExchangeType;
 use bytes::Bytes;
 use rabbitmq_common::AMQP_PROTOCOL_HEADER;
 use rabbit_server::broker::Broker;
-use rabbit_server::node_sup::serve_listener;
+use rabbit_server::node_sup::serve_listener_default;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
@@ -172,7 +172,7 @@ async fn spawn_broker() -> String {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap().to_string();
     tokio::spawn(async move {
-        serve_listener(listener, Broker::shared(), rabbit_server::auth_store::default_store(), None).await;
+        serve_listener_default(listener, Broker::shared(), rabbit_server::auth_store::default_store(), None).await;
     });
     addr
 }

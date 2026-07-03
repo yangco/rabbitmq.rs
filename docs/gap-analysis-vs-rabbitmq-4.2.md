@@ -73,7 +73,7 @@
 | X.509 证书认证 | ❌ | SASL 仅 PLAIN/AMQPLAIN；EXTERNAL 被拒（`connection/auth.rs`） |
 | 配置加密值 | ❌ | 密码明文存（`auth_store.rs`） |
 | CORS 加固 | ❌ | 管理 API 无 CORS、无认证，绑 `0.0.0.0:15672` |
-| 用户/权限/vhost 隔离 | 🟡 | 有 guest/guest（SASL PLAIN）；**vhost 不强制**（`reader.rs:451` 接受任意 vhost），无 read/write/configure 权限粒度，无 vhost 注册表 |
+| 用户/权限/vhost 隔离 | 🟡 | 有 guest/guest（SASL PLAIN，administrator tag）；users/permissions/vhosts 现为完整管理实体（HTTP CRUD + 共享 store）；**但** vhost 不是真命名空间（队列/交换仍全局）、权限正则未在操作上强制校验、API 本身仍无认证 |
 
 ## 8. 管理与运维
 
@@ -81,9 +81,9 @@
 |---|---|---|
 | 管理 UI | ❌ | 仅 JSON API，无前端资源 |
 | rabbitmqadmin v2 / CLI | ✅ | `rabbit-ctl` 支持 `join-cluster`、`cluster-status`、`list-queues`、`list-exchanges`（GET 管理 API） |
-| HTTP 管理 API | 🟡 | overview/exchanges/queues/bindings/cluster status/join/`queues/:name/stats`；**缺** users/permissions/vhosts/connections/channels/aliveness-test、写操作、policy |
+| HTTP 管理 API | ✅ | 全套 RabbitMQ 兼容端点：overview/exchanges/queues/bindings CRUD + `queues/:vhost/:name` (PUT/DELETE/GET/get/purge) + definitions 导入(POST)/导出 + users/permissions/vhosts/whoami CRUD + connections/channels 实时注册表（含 `DELETE /connections/:name` 强关）+ policies/operator_policies/parameters CRUD + aliveness-test/nodes/healthchecks。`MgmtCtx` 轴心态 + NodeSup 单例（users/permissions/vhosts/connections/channels 共享给鉴权）。`tests/management_api.rs`（11 例 e2e，裸 HTTP 客户端）|
 | Prometheus 指标 | ✅ | 队列/交换/绑定总数 gauge + per-queue 深度 gauge（`rabbitmq_queue_messages{queue="..."}`，通过 StatsQuery 实时查询每个队列 actor） |
-| 定义导入/导出 | 🟡 | export 有（浅，无 users/perms/vhosts）；**import 无** |
+| 定义导入/导出 | ✅ | 导出（exchanges/queues/bindings）+ 导入（`POST /api/definitions` 回放 declare/bind）。users/perms/vhosts 仍仅运行时（in-memory），不入 definitions |
 
 ## 9. 扩展性
 

@@ -42,6 +42,12 @@ pub struct Broker {
     /// applied queue metadata from it to spawn actors for queues declared on
     /// other nodes. None in standalone mode.
     pub khepri: Option<rabbit_cluster::KhepriStore>,
+    /// Named + operator policies (in-memory this phase). Applied to matching
+    /// queues/exchanges at declare time by the channel.
+    pub policies: crate::policy::PolicyRegistry,
+    /// Plugin-style runtime parameters (in-memory). Stored for API parity; no
+    /// plugin consumes them yet.
+    pub parameters: crate::policy::ParameterStore,
 }
 
 impl Default for Broker {
@@ -56,6 +62,8 @@ impl Default for Broker {
             stream_registry: crate::node_rpc::new_stream_registry(),
             stream_groups: crate::node_rpc::new_stream_groups(),
             khepri: None,
+            policies: crate::policy::new_policy_registry(),
+            parameters: crate::policy::new_parameter_store(),
         }
     }
 }
@@ -84,6 +92,8 @@ impl Broker {
             stream_registry: crate::node_rpc::new_stream_registry(),
             stream_groups: crate::node_rpc::new_stream_groups(),
             khepri: None,
+            policies: crate::policy::new_policy_registry(),
+            parameters: crate::policy::new_parameter_store(),
         })))
     }
 
@@ -328,6 +338,79 @@ impl Broker {
     /// Look up a queue's live actor by name.
     pub fn queue_actor(&self, name: &str) -> Option<ActorRef<QueueMessage>> {
         self.queue_actors.get(name).cloned()
+    }
+
+    /// Declare + spawn a quorum queue, mirroring the channel's declare path.
+    /// Shared by the AMQP channel (`queue.declare`) and the management API
+    /// (`PUT /api/queues/:vhost/:name`). Resolves the effective named/operator
+    /// policy from the registry, spawns the `QuorumQueue` actor, optionally
+    /// replicates the declaration via the metadata raft, and registers the
+    /// metadata + actor. Caller must not hold a broker write lock across the
+    /// spawn.
+    pub async fn declare_quorum_queue(
+        shared: SharedBroker,
+        name: &str,
+        durable: bool,
+        auto_delete: bool,
+        arguments: amqp_codec::domain::FieldTable,
+        raft: Option<&rabbit_cluster::Raft>,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        // Idempotent: a re-declare of an existing queue is a no-op (对位
+        // rabbit_amqqueue idempotent declare).
+        if shared.read().unwrap().queue_actor(name).is_some() {
+            return Ok(());
+        }
+        // Resolve effective policy + parse into a QueuePolicy.
+        let policy = {
+            let policies = shared.read().unwrap().policies.clone();
+            let eff = crate::policy::effective_definition(
+                &policies, "/", name, crate::policy::ApplyTo::Queues,
+            );
+            let merged = crate::policy::merge_into_args(&arguments, &eff);
+            crate::queue_policy::QueuePolicy::parse(&merged)
+        };
+        let node_id = std::env::var("RABBITMQ_RS_NODE_ID")
+            .ok()
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(1);
+        let addr = std::env::var("RABBITMQ_RS_RAFT_ADDR")
+            .unwrap_or_else(|_| "127.0.0.1:0".into());
+        let registry = shared.read().unwrap().quorum_registry.clone();
+        let (queue_ref, _handle) = ractor::Actor::spawn(
+            None,
+            crate::quorum::QuorumQueue,
+            crate::quorum::QuorumQueueArgs {
+                name: name.to_string(),
+                broker: shared.clone(),
+                policy,
+                node_id,
+                addr,
+                registry,
+            },
+        )
+        .await?;
+        if let Some(raft) = raft {
+            let _ = raft
+                .client_write(rabbit_cluster::KhepriOp::DeclareQueue {
+                    name: name.to_string(),
+                    durable,
+                    exclusive: false,
+                    auto_delete,
+                    primary_node: 0,
+                    queue_type: "quorum".to_string(),
+                })
+                .await;
+        }
+        shared.write().unwrap().declare_queue(
+            QueueMeta {
+                name: name.to_string(),
+                durable,
+                exclusive: false,
+                auto_delete,
+            },
+            queue_ref,
+        )?;
+        Ok(())
     }
 
     /// Teardown a queue: stop its actor, drop it from the registries, and (for

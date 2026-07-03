@@ -13,7 +13,7 @@ use amqp_codec::generated::{
     ConnectionStartOkArgs, ConnectionTuneOkArgs,
 };
 use rabbitmq_common::AMQP_PROTOCOL_HEADER;
-use rabbit_server::node_sup::serve_listener;
+use rabbit_server::node_sup::serve_listener_default;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
@@ -77,7 +77,7 @@ async fn spawn_broker() -> std::net::SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
-        serve_listener(listener, rabbit_server::broker::Broker::shared(), rabbit_server::auth_store::default_store(), None).await;
+        serve_listener_default(listener, rabbit_server::broker::Broker::shared(), rabbit_server::auth_store::default_store(), None).await;
     });
     addr
 }

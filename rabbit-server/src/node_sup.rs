@@ -115,17 +115,35 @@ impl Actor for NodeSup {
         // Load unified config.
         let config = crate::config::Config::load();
 
+        // Process-wide singletons shared across AMQP / Stream / management so
+        // that management writes (users, permissions, vhosts) are visible to
+        // auth, and live connection/channel registries are populated for the
+        // management API. 对位: rabbit_auth_backend_internal user table +
+        // rabbit_connection_tracking.
+        let users = crate::auth_store::default_store();
+        let permissions = crate::auth_store::default_permissions();
+        let vhosts = crate::vhost::default_vhosts();
+        let connections = crate::connection_registry::new_connection_registry();
+        let channels = crate::connection_registry::new_channel_registry();
+
         // Spawn the management HTTP API alongside the AMQP listener.
         let mgmt_bind = format!("0.0.0.0:{}", config.management_tcp_port);
-        let mgmt_broker = broker.clone();
+        let ctx = std::sync::Arc::new(crate::management::MgmtCtx {
+            broker: broker.clone(),
+            users: users.clone(),
+            permissions: permissions.clone(),
+            vhosts: vhosts.clone(),
+            connections: connections.clone(),
+            channels: channels.clone(),
+        });
         tokio::spawn(async move {
-            crate::management::serve_management(&mgmt_bind, mgmt_broker).await;
+            crate::management::serve_management(&mgmt_bind, ctx).await;
         });
 
         // Stream listener (:5552) if enabled.
         if config.stream_enabled {
             let stream_bind = config.stream_listeners_tcp_default.clone();
-            let stream_users = crate::auth_store::default_store();
+            let stream_users = users.clone();
             let stream_registry = broker.read().unwrap().stream_registry.clone();
             let stream_broker = broker.clone();
             tokio::spawn(async move {
@@ -140,15 +158,21 @@ impl Actor for NodeSup {
                 let amqp10_raft = raft.clone();
                 let amqp10_bind = amqp10_bind.clone();
                 let sup_clone = myself.clone();
+                let users_a10 = users.clone();
+                let conns_a10 = connections.clone();
+                let chans_a10 = channels.clone();
                 tokio::spawn(async move {
-                    run_accept_loop(sup_clone, amqp10_bind, amqp10_broker, amqp10_raft).await;
+                    run_accept_loop(sup_clone, amqp10_bind, amqp10_broker, amqp10_raft, users_a10, conns_a10, chans_a10).await;
                 });
             }
         }
 
         let sup = myself.clone();
+        let users_loop = users.clone();
+        let conns_loop = connections.clone();
+        let chans_loop = channels.clone();
         tokio::spawn(async move {
-            run_accept_loop(sup, bind, broker, raft).await;
+            run_accept_loop(sup, bind, broker, raft, users_loop, conns_loop, chans_loop).await;
         });
         Ok(())
     }
@@ -171,7 +195,15 @@ impl Actor for NodeSup {
 
 /// Bind `bind` and accept connections forever, spawning reader+writer per conn.
 /// 对位: ranch acceptor loop + rabbit_connection_sup per connection.
-async fn run_accept_loop(sup: ActorRef<NodeSupMessage>, bind: String, broker: crate::broker::SharedBroker, raft: Option<rabbit_cluster::Raft>) {
+async fn run_accept_loop(
+    sup: ActorRef<NodeSupMessage>,
+    bind: String,
+    broker: crate::broker::SharedBroker,
+    raft: Option<rabbit_cluster::Raft>,
+    users: crate::auth_store::SharedUserStore,
+    connections: crate::connection_registry::ConnectionRegistry,
+    channels: crate::connection_registry::ChannelRegistry,
+) {
     let listener = match TcpListener::bind(&bind).await {
         Ok(l) => {
             info!(%bind, "rabbitmq.rs listening");
@@ -185,7 +217,27 @@ async fn run_accept_loop(sup: ActorRef<NodeSupMessage>, bind: String, broker: cr
             return;
         }
     };
-    serve_listener(listener, broker, crate::auth_store::default_store(), raft).await;
+    serve_listener(listener, broker, users, raft, connections, channels).await;
+}
+
+/// Test convenience: `serve_listener` with fresh (unshared) registries. Tests
+/// don't need the management API to see their connections, so each call gets
+/// its own empty registries.
+pub async fn serve_listener_default(
+    listener: TcpListener,
+    broker: crate::broker::SharedBroker,
+    users: crate::auth_store::SharedUserStore,
+    raft: Option<rabbit_cluster::Raft>,
+) {
+    serve_listener(
+        listener,
+        broker,
+        users,
+        raft,
+        crate::connection_registry::new_connection_registry(),
+        crate::connection_registry::new_channel_registry(),
+    )
+    .await;
 }
 
 /// Accept connections on an existing listener. Exposed so tests can bind a
@@ -197,21 +249,30 @@ pub async fn serve_listener(
     broker: crate::broker::SharedBroker,
     users: crate::auth_store::SharedUserStore,
     raft: Option<rabbit_cluster::Raft>,
+    connections: crate::connection_registry::ConnectionRegistry,
+    channels: crate::connection_registry::ChannelRegistry,
 ) {
-    let mut conn_id: u64 = 0;
     loop {
         match listener.accept().await {
             Ok((sock, peer)) => {
-                conn_id += 1;
-                info!(conn_id, %peer, "connection accepted");
+                info!(%peer, "connection accepted");
                 // P0-latency: disable Nagle's algorithm for low-latency small-frame delivery.
                 let _ = sock.set_nodelay(true);
                 let (read_half, write_half) = sock.into_split();
                 let broker = broker.clone();
                 let users = users.clone();
                 let raft = raft.clone();
+                let connections = connections.clone();
+                let channels = channels.clone();
+                let peer_host = peer.ip().to_string();
+                let peer_port = peer.port();
                 tokio::spawn(async move {
-                    if let Err(e) = spawn_connection(read_half, write_half, broker, users, raft).await {
+                    if let Err(e) = spawn_connection(
+                        read_half, write_half, broker, users, raft, connections, channels,
+                        peer_host, peer_port,
+                    )
+                    .await
+                    {
                         error!(error = ?e, "connection setup failed");
                     }
                 });
@@ -225,12 +286,17 @@ pub async fn serve_listener(
 }
 
 /// Spawn the writer + reader for one connection and await their termination.
+#[allow(clippy::too_many_arguments)]
 async fn spawn_connection(
     read_half: tokio::net::tcp::OwnedReadHalf,
     write_half: tokio::net::tcp::OwnedWriteHalf,
     broker: crate::broker::SharedBroker,
     users: crate::auth_store::SharedUserStore,
     raft: Option<rabbit_cluster::Raft>,
+    connections: crate::connection_registry::ConnectionRegistry,
+    channels: crate::connection_registry::ChannelRegistry,
+    peer_host: String,
+    peer_port: u16,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let writer_config = crate::connection::writer::WriterConfig::from_env();
     let (writer_ref, writer_handle) = Actor::spawn(
@@ -251,6 +317,10 @@ async fn spawn_connection(
             broker,
             users,
             raft,
+            connections,
+            channels_reg: channels,
+            peer_host,
+            peer_port,
         },
     )
     .await?;

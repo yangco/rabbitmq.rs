@@ -239,7 +239,21 @@ impl Channel {
                     );
                     return;
                 }
-                let policy = crate::queue_policy::QueuePolicy::parse(&arguments);
+                let policy = {
+                    // Resolve matching named/operator policies + merge their
+                    // definition onto the declare args (explicit args win).
+                    // 对位: rabbit_policy merge at queue.declare. 对位:
+                    // deps/rabbit/src/rabbit_policy.erl effective_definition.
+                    let policies = state.broker.read().unwrap().policies.clone();
+                    let eff_def = crate::policy::effective_definition(
+                        &policies,
+                        "/",
+                        &name,
+                        crate::policy::ApplyTo::Queues,
+                    );
+                    let merged = crate::policy::merge_into_args(&arguments, &eff_def);
+                    crate::queue_policy::QueuePolicy::parse(&merged)
+                };
                 // Quorum is the only queue type (classic removed). `x-queue-type=classic`
                 // is silently honored as quorum.
                 // Quorum queues do not support `exclusive` (对位 rabbit_quorum_queue
