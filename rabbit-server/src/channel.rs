@@ -74,6 +74,10 @@ pub struct ChannelArgs {
     pub broker: SharedBroker,
     /// Optional Raft handle for cluster metadata replication.
     pub raft: Option<rabbit_cluster::Raft>,
+    /// Authenticated user (for access-control checks). None if unauthenticated.
+    pub username: Option<String>,
+    /// Negotiated vhost (for access-control checks).
+    pub vhost: String,
 }
 
 /// A parsed AMQP frame destined for the channel (P2-latency batch).
@@ -114,6 +118,10 @@ pub struct ChannelState {
     /// When Some, metadata writes go through raft.client_write() instead of
     /// direct broker mutation.
     raft: Option<rabbit_cluster::Raft>,
+    /// Authenticated user (None = unauthenticated, e.g. AMQP 1.0 default path).
+    username: Option<String>,
+    /// Negotiated vhost for this channel's access-control checks.
+    vhost: String,
 }
 
 /// Channel actor. 对位: rabbit_channel process.
@@ -144,6 +152,11 @@ impl Channel {
             AmqpMethod::BasicPublish(BasicPublishArgs {
                 exchange, routing_key, ..
             }) => {
+                // Access check: write on the target exchange. 对位
+                // rabbit_access_control check_resource_access(write).
+                if !state.require(crate::access::Op::Write, &exchange, 60, 40) {
+                    return;
+                }
                 state.assembler.on_publish(PendingPublish {
                     exchange,
                     routing_key,
@@ -154,6 +167,9 @@ impl Channel {
             AmqpMethod::ExchangeDeclare(ExchangeDeclareArgs {
                 exchange, type_, durable, ..
             }) => {
+                if !state.require(crate::access::Op::Configure, &exchange, 40, 10) {
+                    return;
+                }
                 let et = parse_exchange_type(&type_).unwrap_or(ExchangeType::Direct);
                 if let Some(raft) = &state.raft {
                     let _ = raft.client_write(rabbit_cluster::KhepriOp::DeclareExchange {
@@ -210,6 +226,10 @@ impl Channel {
                 } else {
                     queue
                 };
+                // Access check: configure on the queue name.
+                if !state.require(crate::access::Op::Configure, &name, 50, 10) {
+                    return;
+                }
                 // exclusive: AMQP requires a 405 RESOURCE_LOCKED if the name is
                 // already in use (对位 rabbit_amqqueue declare exclusive check).
                 if exclusive && state.broker.read().unwrap().queue_actor(&name).is_some() {
@@ -333,6 +353,13 @@ impl Channel {
             AmqpMethod::QueueBind(QueueBindArgs {
                 queue, exchange, routing_key, arguments, ..
             }) => {
+                // Bind needs Write on the source exchange AND Read on the dest
+                // queue. 对位: rabbit_access_control bind permission.
+                if !state.require(crate::access::Op::Write, &exchange, 20, 30)
+                    || !state.require(crate::access::Op::Read, &queue, 20, 30)
+                {
+                    return;
+                }
                 if let Some(raft) = &state.raft {
                     let _ = raft.client_write(rabbit_cluster::KhepriOp::Bind {
                         queue: queue.clone(), exchange: exchange.clone(), routing_key: routing_key.clone(),
@@ -354,6 +381,9 @@ impl Channel {
                 no_ack,
                 ..
             }) => {
+                if !state.require(crate::access::Op::Read, &queue, 60, 20) {
+                    return;
+                }
                 let (queue_actor, ctag) = {
                     let broker = state.broker.read().unwrap();
                     let actor = broker.queue_actor(&queue);
@@ -404,6 +434,9 @@ impl Channel {
                 }
             }
             AmqpMethod::BasicGet(BasicGetArgs { queue, no_ack, .. }) => {
+                if !state.require(crate::access::Op::Read, &queue, 60, 70) {
+                    return;
+                }
                 let queue_actor = state.broker.read().unwrap().queue_actor(&queue);
                 if let Some(qa) = queue_actor {
                     let _ = qa.send_message(QueueMessage::Get { reply: myself.clone(), no_ack });
@@ -471,6 +504,9 @@ impl Channel {
                 let amqp_codec::generated::QueueDeleteArgs {
                     queue, nowait, ..
                 } = args;
+                if !state.require(crate::access::Op::Configure, &queue, 50, 40) {
+                    return;
+                }
                 let reply = if nowait { None } else { Some(myself.clone()) };
                 let qa = state.broker.read().unwrap().queue_actor(&queue);
                 match qa {
@@ -492,6 +528,9 @@ impl Channel {
             }
             AmqpMethod::QueuePurge(args) => {
                 let amqp_codec::generated::QueuePurgeArgs { queue, nowait, .. } = args;
+                if !state.require(crate::access::Op::Configure, &queue, 50, 30) {
+                    return;
+                }
                 let reply = if nowait { None } else { Some(myself.clone()) };
                 let qa = state.broker.read().unwrap().queue_actor(&queue);
                 match qa {
@@ -650,6 +689,8 @@ impl Actor for Channel {
             unconfirmed: HashMap::new(),
             prefetch_count: 0,
             raft: args.raft,
+            username: args.username,
+            vhost: args.vhost,
         })
     }
 
@@ -843,6 +884,31 @@ fn write_method(state: &mut ChannelState, method: AmqpMethod) {
         channel: state.channel,
         method,
     }));
+}
+
+impl ChannelState {
+    /// Enforce a `configure`/`write`/`read` access check for `resource`. On
+    /// deny, writes a `channel.close(403 ACCESS_REFUSED)` and returns `false`
+    /// so the caller skips the operation. 对位:
+    /// `rabbit_access_control:check_resource_access` → access_refused close.
+    fn require(&mut self, op: crate::access::Op, resource: &str, class_id: u16, method_id: u16) -> bool {
+        let perms = self.broker.read().unwrap().permissions.clone();
+        let user = self.username.as_deref().unwrap_or("");
+        if crate::access::check(&perms, user, &self.vhost, op, resource) {
+            true
+        } else {
+            write_method(
+                self,
+                AmqpMethod::ChannelClose(amqp_codec::generated::ChannelCloseArgs {
+                    reply_code: 403,
+                    reply_text: format!("ACCESS_REFUSED - access to '{resource}' refused for user '{user}'"),
+                    class_id,
+                    method_id,
+                }),
+            );
+            false
+        }
+    }
 }
 
 fn write_deliver(

@@ -17,3 +17,6 @@ path = "src/main.rs"
 [dependencies]
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "io-util"] }
 serde_json = "1"
+aes-gcm = "0.10"
+base64 = "0.22"
+rand = "0.8"

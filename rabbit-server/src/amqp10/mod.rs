@@ -12,8 +12,9 @@ use amqp10_codec::performative::{self, desc, DeliveryState, Performative, Role};
 use amqp10_codec::types::{decode, encode, Value};
 use ractor::{Actor, ActorProcessingErr, ActorRef};
 use tokio::io::AsyncReadExt;
-use tokio::net::tcp::OwnedReadHalf;
 use tracing::{debug, info, warn};
+
+use crate::connection::reader::ReadHalf;
 
 use crate::auth_store::SharedUserStore;
 use crate::broker::SharedBroker;
@@ -23,6 +24,13 @@ use crate::connection::writer::WriterMessage;
 use crate::queue::{Consumer, MsgId, QueueMessage};
 
 /// Entry point from the 0-9-1 reader when it detects AMQP 1.0 header.
+///
+/// Security stance (see security spec §2/§7): AMQP 1.0 inherits TLS transport
+/// from `spawn_connection` (it reads decrypted bytes when the listener is
+/// TLS-configured). A full AMQP 1.0 SASL handshake (PLAIN + identity) is
+/// deferred — until then AMQP 1.0 should be deployed behind a TLS listener
+/// (+ mTLS for client identity). No-op here; the real loop is
+/// [`run_amqp10_read_loop`].
 pub async fn handle_amqp10_connection(
     _writer: ActorRef<WriterMessage>,
     _broker: SharedBroker,
@@ -36,7 +44,7 @@ pub async fn handle_amqp10_connection(
 ///
 /// 对位: rabbit_amqp_reader.erl recvloop + handle_frame.
 pub async fn run_amqp10_read_loop(
-    mut read_half: OwnedReadHalf,
+    mut read_half: ReadHalf,
     reader_ref: ActorRef<ReaderMessage>,
     broker: SharedBroker,
 ) {

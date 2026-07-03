@@ -43,6 +43,16 @@ serde = { version = "1", features = ["derive"] }
 axum = "0.7"
 thiserror = "1"
 serde_json = "1"
+# Security (TLS + crypto).
+tokio-rustls = "0.26"
+rustls = "0.23"
+rustls-pemfile = "2"
+sha2 = "0.10"
+rand = "0.8"
+base64 = "0.22"
+subtle = "2"
+aes-gcm = "0.10"
+tower-http = { version = "0.5", features = ["cors"] }
 
 [profile.release]
 # AMQP framing benefits from overflow checks; debug perf still matters for a broker.

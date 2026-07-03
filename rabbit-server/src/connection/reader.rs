@@ -17,7 +17,9 @@ use amqp_codec::generated::{
 use rabbitmq_common::AMQP_PROTOCOL_HEADER;
 use ractor::{Actor, ActorProcessingErr, ActorRef};
 use tokio::io::AsyncReadExt;
-use tokio::net::tcp::OwnedReadHalf;
+/// The read half of a connection — a raw TCP half or a TLS half, boxed so the
+/// reader is agnostic to transport. Boxing happens in `spawn_connection`.
+pub type ReadHalf = Box<dyn tokio::io::AsyncRead + Unpin + Send>;
 use tracing::{debug, info, warn};
 
 use crate::channel::{Channel, ChannelArgs, ChannelMessage};
@@ -56,7 +58,7 @@ pub enum ReaderMessage {
 /// Inputs to start a connection reader: the read half, the writer's actor ref,
 /// and the shared broker state (metadata + queue actors).
 pub struct ReaderArgs {
-    pub read_half: OwnedReadHalf,
+    pub read_half: ReadHalf,
     pub writer: ActorRef<WriterMessage>,
     pub broker: crate::broker::SharedBroker,
     pub users: crate::auth_store::SharedUserStore,
@@ -67,6 +69,9 @@ pub struct ReaderArgs {
     pub channels_reg: crate::connection_registry::ChannelRegistry,
     pub peer_host: String,
     pub peer_port: u16,
+    /// mTLS peer identity (cert CN/SAN), set by the TLS accept path. Enables
+    /// SASL EXTERNAL. None on plaintext connections.
+    pub peer_identity: Option<String>,
 }
 
 /// Per-connection mutable state.
@@ -95,6 +100,11 @@ pub struct ReaderState {
     /// This connection's allocated id + human-readable name.
     conn_id: u64,
     conn_name: String,
+    /// mTLS peer identity (cert CN/SAN), or None on plaintext.
+    peer_identity: Option<String>,
+    /// Negotiated vhost (default "/", set on ConnectionOpen). Threaded into
+    /// spawned channels for access-control checks.
+    vhost: String,
 }
 
 /// Connection reader actor. 对位: rabbit_reader process.
@@ -163,6 +173,8 @@ impl Actor for ConnectionReader {
             channels_reg: args.channels_reg,
             conn_id,
             conn_name,
+            peer_identity: args.peer_identity,
+            vhost: "/".to_string(),
         })
     }
 
@@ -271,7 +283,14 @@ impl ConnectionReader {
                 version_major: 0,
                 version_minor: 9,
                 server_properties: build_server_properties(),
-                mechanisms: b"PLAIN AMQPLAIN".to_vec(),
+                mechanisms: if state.peer_identity.is_some() {
+                    // mTLS presented a client cert → advertise EXTERNAL so the
+                    // client can authenticate via the cert CN/SAN. 对位:
+                    // rabbit_auth_mechanism_external (SASL EXTERNAL).
+                    b"PLAIN AMQPLAIN EXTERNAL".to_vec()
+                } else {
+                    b"PLAIN AMQPLAIN".to_vec()
+                },
                 locales: b"en_US".to_vec(),
             }),
         };
@@ -445,7 +464,15 @@ impl ConnectionReader {
     ) -> Result<(), ActorProcessingErr> {
         match (state.conn_state, method) {
             (ConnectionState::Starting, AmqpMethod::ConnectionStartOk(args)) => {
-                match authenticate(&args.mechanism, &args.response, &state.users) {
+                match authenticate(
+                    &args.mechanism,
+                    &args.response,
+                    &state.users,
+                    // peer_identity (mTLS cert CN) is threaded in by the TLS
+                    // accept path; None on plaintext connections → EXTERNAL
+                    // unavailable. 对位: rabbit_reader SASL EXTERNAL.
+                    state.peer_identity.as_deref(),
+                ) {
                     Ok(user) => {
                         state.username = Some(user);
                         // Send Connection.Tune. 对位 rabbit_reader.erl:1563.
@@ -512,15 +539,38 @@ impl ConnectionReader {
                 Ok(())
             }
             (ConnectionState::Opening, AmqpMethod::ConnectionOpen(args)) => {
-                // P1 accepts any vhost; real vhost access control is P2.
-                info!(vhost = %args.virtual_host, "connection open");
-                // Record the authenticated user + chosen vhost on the connection
-                // for `/api/connections`. 对位: rabbit_reader setting vhost.
+                let vhost = args.virtual_host.clone();
+                info!(vhost = %vhost, "connection open");
+                // Vhost access control: the user must be granted the vhost AND
+                // the vhost must exist. Refuse with 530 NOT_ALLOWED otherwise.
+                // 对位: rabbit_access_control check_vhost_access.
+                let user_entry = state
+                    .username
+                    .as_ref()
+                    .and_then(|u| state.users.read().unwrap().get(u).cloned());
+                let allowed = match &user_entry {
+                    Some(u) => crate::auth_store::has_vhost_access(u, &vhost),
+                    None => false,
+                };
+                if !allowed {
+                    warn!(user = ?state.username, %vhost, "vhost access refused");
+                    send_close_with_method(
+                        &state.writer,
+                        530,
+                        "NOT_ALLOWED - vhost access refused",
+                        10,
+                        40,
+                    )
+                    .await;
+                    begin_close(&myself, state);
+                    return Ok(());
+                }
+                state.vhost = vhost.clone();
                 crate::connection_registry::set_connection_open(
                     &state.connections,
                     state.conn_id,
                     state.username.clone(),
-                    args.virtual_host.clone(),
+                    vhost.clone(),
                 );
                 let open_ok = Frame::Method {
                     channel: 0,
@@ -577,6 +627,9 @@ impl ConnectionReader {
                     writer: state.writer.clone(),
                     broker: state.broker.clone(),
                     raft: state.raft.clone(),
+                    // Threaded for access-control: who + which vhost.
+                    username: state.username.clone(),
+                    vhost: state.vhost.clone(),
                 },
             )
             .await?;
@@ -668,7 +721,7 @@ async fn send_close_with_method(
 /// Owns the read half: reads the protocol header then frames, feeding the
 /// reader actor. 对位: rabbit_reader.erl recvloop / mainloop.
 async fn run_read_loop(
-    mut read_half: OwnedReadHalf,
+    mut read_half: ReadHalf,
     reader: ActorRef<ReaderMessage>,
     broker: crate::broker::SharedBroker,
 ) {
@@ -805,7 +858,7 @@ mod tests {
             None,
             ConnectionWriter,
             crate::connection::writer::WriterArgs {
-                write_half,
+                write_half: Box::new(write_half),
                 config: crate::connection::writer::WriterConfig {
                     batch_size: 0,
                     flush_interval: std::time::Duration::from_millis(1),
@@ -818,7 +871,7 @@ mod tests {
             None,
             ConnectionReader,
             ReaderArgs {
-                read_half,
+                read_half: Box::new(read_half),
                 writer: writer_ref,
                 broker: crate::broker::Broker::shared(),
                 users: crate::auth_store::default_store(),
@@ -827,6 +880,7 @@ mod tests {
                 channels_reg: crate::connection_registry::new_channel_registry(),
                 peer_host: "127.0.0.1".to_string(),
                 peer_port: 0,
+                peer_identity: None,
             },
         )
         .await

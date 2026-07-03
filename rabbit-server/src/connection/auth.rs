@@ -46,25 +46,39 @@ pub fn parse_plain_response(resp: &[u8]) -> Result<(String, String), AuthError> 
 /// Authenticate a connection given the client's chosen mechanism and response.
 /// On success returns the authenticated username.
 ///
-/// P8: supports PLAIN + AMQPLAIN against a [`UserStore`](crate::auth_store).
+/// Supports PLAIN + AMQPLAIN against a [`SharedUserStore`](crate::auth_store),
+/// verifying the password via [`crate::auth_store::verify_password`] (hashed
+/// storage). `EXTERNAL` is accepted only when `peer_identity` is `Some` (mTLS
+/// client certificate CN/SAN present); the identity must name an existing user.
+/// 对位: rabbit_auth_mechanism_plain + rabbit_auth_mechanism_anonymous
+/// (EXTERNAL maps the TLS peer to a user).
 pub fn authenticate(
     mechanism: &str,
     response: &[u8],
     users: &crate::auth_store::SharedUserStore,
+    peer_identity: Option<&str>,
 ) -> Result<String, AuthError> {
-    let (user, pass) = match mechanism {
-        "PLAIN" => parse_plain_response(response)?,
-        "AMQPLAIN" => parse_amqplain_response(response)?,
-        other => return Err(AuthError::UnsupportedMechanism(other.to_string())),
-    };
-    let store = users.read().unwrap();
-    let entry = store
-        .get(&user)
-        .ok_or(AuthError::AccessRefused)?;
-    if entry.password != pass {
-        return Err(AuthError::AccessRefused);
+    if mechanism == "EXTERNAL" {
+        let cn = peer_identity.ok_or(AuthError::UnsupportedMechanism("EXTERNAL".into()))?;
+        let store = users.read().unwrap();
+        if store.get(cn).is_some() {
+            Ok(cn.to_string())
+        } else {
+            Err(AuthError::AccessRefused)
+        }
+    } else {
+        let (user, pass) = match mechanism {
+            "PLAIN" => parse_plain_response(response)?,
+            "AMQPLAIN" => parse_amqplain_response(response)?,
+            other => return Err(AuthError::UnsupportedMechanism(other.to_string())),
+        };
+        let store = users.read().unwrap();
+        let entry = store.get(&user).ok_or(AuthError::AccessRefused)?;
+        if !crate::auth_store::verify_password(&pass, &entry.password) {
+            return Err(AuthError::AccessRefused);
+        }
+        Ok(user)
     }
-    Ok(user)
 }
 
 /// Parse an AMQPLAIN response (a field table with login + password longstr).
@@ -139,30 +153,50 @@ mod tests {
     fn authenticate_guest_succeeds() {
         let resp = plain("guest", "guest");
         let store = crate::auth_store::default_store();
-        assert_eq!(authenticate("PLAIN", &resp, &store).unwrap(), "guest");
+        assert_eq!(authenticate("PLAIN", &resp, &store, None).unwrap(), "guest");
     }
 
     #[test]
     fn authenticate_wrong_password_refused() {
         let resp = plain("guest", "wrong");
         let store = crate::auth_store::default_store();
-        assert_eq!(authenticate("PLAIN", &resp, &store), Err(AuthError::AccessRefused));
+        assert_eq!(authenticate("PLAIN", &resp, &store, None), Err(AuthError::AccessRefused));
     }
 
     #[test]
     fn authenticate_unknown_user_refused() {
         let resp = plain("nobody", "x");
         let store = crate::auth_store::default_store();
-        assert_eq!(authenticate("PLAIN", &resp, &store), Err(AuthError::AccessRefused));
+        assert_eq!(authenticate("PLAIN", &resp, &store, None), Err(AuthError::AccessRefused));
     }
 
     #[test]
-    fn authenticate_rejects_unsupported_mechanism() {
+    fn authenticate_rejects_external_without_peer_identity() {
+        // EXTERNAL with no mTLS peer identity → unsupported on this connection.
         let resp = plain("guest", "guest");
         let store = crate::auth_store::default_store();
         assert_eq!(
-            authenticate("EXTERNAL", &resp, &store),
+            authenticate("EXTERNAL", &resp, &store, None),
             Err(AuthError::UnsupportedMechanism("EXTERNAL".into()))
+        );
+    }
+
+    #[test]
+    fn authenticate_external_with_known_peer_identity_succeeds() {
+        let store = crate::auth_store::default_store();
+        // guest exists; an mTLS cert with CN=guest authenticates as guest.
+        assert_eq!(
+            authenticate("EXTERNAL", &[], &store, Some("guest")).unwrap(),
+            "guest"
+        );
+    }
+
+    #[test]
+    fn authenticate_external_with_unknown_peer_identity_refused() {
+        let store = crate::auth_store::default_store();
+        assert_eq!(
+            authenticate("EXTERNAL", &[], &store, Some("nobody")),
+            Err(AuthError::AccessRefused)
         );
     }
 }

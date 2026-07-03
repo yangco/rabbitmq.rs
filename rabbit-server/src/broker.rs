@@ -45,6 +45,10 @@ pub struct Broker {
     /// Named + operator policies (in-memory this phase). Applied to matching
     /// queues/exchanges at declare time by the channel.
     pub policies: crate::policy::PolicyRegistry,
+    /// Per-(vhost, user) configure/write/read grants. Canonical store for the
+    /// channel's access checks + the management API. An `Arc<RwLock<..>>` so
+    /// the check takes this lock, not the broker lock.
+    pub permissions: crate::auth_store::SharedPermissionStore,
     /// Plugin-style runtime parameters (in-memory). Stored for API parity; no
     /// plugin consumes them yet.
     pub parameters: crate::policy::ParameterStore,
@@ -64,6 +68,7 @@ impl Default for Broker {
             khepri: None,
             policies: crate::policy::new_policy_registry(),
             parameters: crate::policy::new_parameter_store(),
+            permissions: crate::auth_store::default_permissions(),
         }
     }
 }
@@ -94,6 +99,7 @@ impl Broker {
             khepri: None,
             policies: crate::policy::new_policy_registry(),
             parameters: crate::policy::new_parameter_store(),
+            permissions: crate::auth_store::default_permissions(),
         })))
     }
 

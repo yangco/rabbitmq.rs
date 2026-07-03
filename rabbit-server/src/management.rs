@@ -5,12 +5,15 @@
 
 use std::sync::Arc;
 
-use axum::extract::{Path, State};
-use axum::response::IntoResponse;
+use axum::extract::{Path, Request, State};
+use axum::middleware::{from_fn, Next};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
 use axum::Router;
+use base64::Engine;
 use ractor::ActorRef;
 use serde::{Deserialize, Serialize};
+use tower_http::cors::CorsLayer;
 use tracing::info;
 
 use crate::auth_store::{SharedPermissionStore, SharedUserStore};
@@ -53,10 +56,83 @@ pub async fn serve_management(bind: &str, ctx: Arc<MgmtCtx>) {
 /// Drive the management server on an already-bound listener. Exposed for tests
 /// that bind an ephemeral port themselves.
 pub async fn serve_management_on(listener: tokio::net::TcpListener, ctx: Arc<MgmtCtx>) {
-    let app = management_router().with_state(ctx);
+    let auth_ctx = ctx.clone();
+    let app = management_router()
+        .with_state(ctx)
+        // Basic-auth gate (whoami exempt) + permissive CORS so a future browser
+        // UI can call the API. 对位: rabbitmq_management HTTP basic auth + CORS.
+        .layer(from_fn(move |req, next| {
+            let ctx = auth_ctx.clone();
+            async move { require_basic_auth(ctx, req, next).await }
+        }))
+        .layer(CorsLayer::permissive());
     axum::serve(listener, app).await.unwrap_or_else(|e| {
         tracing::error!(error = ?e, "management server error");
     });
+}
+
+/// Basic-auth middleware: parse `Authorization: Basic <b64 user:pass>`, verify
+/// the password, and require a `management`/`monitoring`/`administrator` tag.
+/// `GET /api/whoami` is exempt (it echoes the principal back). 对位:
+/// rabbitmq_management's `rabbit_auth_backend_internal` HTTP basic check.
+async fn require_basic_auth(
+    ctx: Arc<MgmtCtx>,
+    req: Request,
+    next: Next,
+) -> Response {
+    if req.uri().path() == "/api/whoami" {
+        return next.run(req).await;
+    }
+    let Some(cred) = basic_credentials(&req) else {
+        return unauthorized("missing or malformed Authorization");
+    };
+    // Scope the read guard: std::sync::RwLockReadGuard is !Send, so it must be
+    // dropped before the `next.run(req).await` below. Clone the needed fields.
+    let (password_hash, tags_ok) = {
+        let store = ctx.users.read().unwrap();
+        let Some(user) = store.get(&cred.0) else {
+            return unauthorized("unknown user");
+        };
+        let tags_ok = user.tags.iter().any(|t| {
+            matches!(t.as_str(), "management" | "monitoring" | "administrator" | "policymaker")
+        });
+        (user.password.clone(), tags_ok)
+    };
+    if !crate::auth_store::verify_password(&cred.1, &password_hash) {
+        return unauthorized("bad password");
+    }
+    if !tags_ok {
+        return unauthorized("user lacks management tag");
+    }
+    next.run(req).await
+}
+
+fn unauthorized(msg: &str) -> Response {
+    (
+        axum::http::StatusCode::UNAUTHORIZED,
+        [
+            (axum::http::header::WWW_AUTHENTICATE, "Basic realm=\"rabbitmq.rs\"".to_string()),
+            (axum::http::header::CONTENT_TYPE, "application/json".to_string()),
+        ],
+        format!("{{\"error\":\"{msg}\"}}"),
+    )
+        .into_response()
+}
+
+/// Decode `Authorization: Basic <b64>` → `(user, pass)`. None if absent/bad.
+fn basic_credentials(req: &Request) -> Option<(String, String)> {
+    let h = req.headers().get(axum::http::header::AUTHORIZATION)?;
+    let s = h.to_str().ok()?;
+    if !s.starts_with("Basic ") {
+        return None;
+    }
+    let b64 = &s[6..];
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(b64.as_bytes())
+        .ok()?;
+    let s = String::from_utf8(decoded).ok()?;
+    let (u, p) = s.split_once(':')?;
+    Some((u.to_string(), p.to_string()))
 }
 
 /// Build the management Router (all routes). Returned separately so tests can

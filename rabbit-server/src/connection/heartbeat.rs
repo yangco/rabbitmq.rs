@@ -108,7 +108,7 @@ mod tests {
             None,
             ConnectionWriter,
             crate::connection::writer::WriterArgs {
-                write_half,
+                write_half: Box::new(write_half),
                 config: crate::connection::writer::WriterConfig {
                     batch_size: 0, // flush immediately in tests
                     flush_interval: std::time::Duration::from_millis(1),

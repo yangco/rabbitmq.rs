@@ -115,6 +115,24 @@ impl Actor for NodeSup {
         // Load unified config.
         let config = crate::config::Config::load();
 
+        // Build the TLS server config (shared across TLS listeners) when
+        // `ssl_options.certfile` is configured. 对位: rabbit_ssl_options.
+        let tls_config: Option<std::sync::Arc<rustls::ServerConfig>> =
+            if !config.ssl_options.certfile.as_os_str().is_empty() {
+                match crate::tls::build_server_config(&config.ssl_options) {
+                    Ok(c) => {
+                        info!("TLS listener enabled (certfile = {:?})", config.ssl_options.certfile);
+                        Some(c)
+                    }
+                    Err(e) => {
+                        tracing::error!(error = ?e, "TLS config build failed; continuing plaintext-only");
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+
         // Process-wide singletons shared across AMQP / Stream / management so
         // that management writes (users, permissions, vhosts) are visible to
         // auth, and live connection/channel registries are populated for the
@@ -125,6 +143,27 @@ impl Actor for NodeSup {
         let vhosts = crate::vhost::default_vhosts();
         let connections = crate::connection_registry::new_connection_registry();
         let channels = crate::connection_registry::new_channel_registry();
+        // Unify the broker's permissions + seed default_user/default_pass from
+        // config so management-API permission writes + the configured default
+        // user are visible to the channel's access checks. 对位:
+        // rabbit_access_control + default_user/pass.
+        broker.write().unwrap().permissions = permissions.clone();
+        crate::auth_store::upsert_permission(
+            &permissions,
+            "/",
+            &config.default_user,
+            crate::auth_store::Permission {
+                configure: ".*".to_string(),
+                write: ".*".to_string(),
+                read: ".*".to_string(),
+            },
+        );
+        crate::auth_store::upsert_user(
+            &users,
+            &config.default_user,
+            &config.default_pass,
+            vec!["administrator".to_string()],
+        );
 
         // Spawn the management HTTP API alongside the AMQP listener.
         let mgmt_bind = format!("0.0.0.0:{}", config.management_tcp_port);
@@ -162,18 +201,36 @@ impl Actor for NodeSup {
                 let conns_a10 = connections.clone();
                 let chans_a10 = channels.clone();
                 tokio::spawn(async move {
-                    run_accept_loop(sup_clone, amqp10_bind, amqp10_broker, amqp10_raft, users_a10, conns_a10, chans_a10).await;
+                    run_accept_loop(sup_clone, amqp10_bind, amqp10_broker, amqp10_raft, users_a10, conns_a10, chans_a10, None).await;
                 });
             }
         }
 
-        let sup = myself.clone();
-        let users_loop = users.clone();
-        let conns_loop = connections.clone();
-        let chans_loop = channels.clone();
-        tokio::spawn(async move {
-            run_accept_loop(sup, bind, broker, raft, users_loop, conns_loop, chans_loop).await;
-        });
+        // Plaintext AMQP 0-9-1 listener (skipped if TLS-only is requested).
+        if !config.ssl_disable_nontls {
+            let sup = myself.clone();
+            let users_loop = users.clone();
+            let conns_loop = connections.clone();
+            let chans_loop = channels.clone();
+            let broker_loop = broker.clone();
+            let raft_loop = raft.clone();
+            tokio::spawn(async move {
+                run_accept_loop(sup, bind, broker_loop, raft_loop, users_loop, conns_loop, chans_loop, None).await;
+            });
+        }
+
+        // TLS AMQP 0-9-1 listener on `listeners.ssl.default` when configured.
+        if let (Some(ssl_bind), Some(tls)) = (config.listeners_ssl_default.clone(), tls_config.clone()) {
+            let sup = myself.clone();
+            let users_loop = users.clone();
+            let conns_loop = connections.clone();
+            let chans_loop = channels.clone();
+            let broker_loop = broker.clone();
+            let raft_loop = raft.clone();
+            tokio::spawn(async move {
+                run_accept_loop(sup, ssl_bind, broker_loop, raft_loop, users_loop, conns_loop, chans_loop, Some(tls)).await;
+            });
+        }
         Ok(())
     }
 
@@ -195,6 +252,7 @@ impl Actor for NodeSup {
 
 /// Bind `bind` and accept connections forever, spawning reader+writer per conn.
 /// 对位: ranch acceptor loop + rabbit_connection_sup per connection.
+#[allow(clippy::too_many_arguments)]
 async fn run_accept_loop(
     sup: ActorRef<NodeSupMessage>,
     bind: String,
@@ -203,10 +261,11 @@ async fn run_accept_loop(
     users: crate::auth_store::SharedUserStore,
     connections: crate::connection_registry::ConnectionRegistry,
     channels: crate::connection_registry::ChannelRegistry,
+    tls: Option<std::sync::Arc<rustls::ServerConfig>>,
 ) {
     let listener = match TcpListener::bind(&bind).await {
         Ok(l) => {
-            info!(%bind, "rabbitmq.rs listening");
+            info!(%bind, tls_enabled = tls.is_some(), "rabbitmq.rs listening");
             l
         }
         Err(e) => {
@@ -217,12 +276,12 @@ async fn run_accept_loop(
             return;
         }
     };
-    serve_listener(listener, broker, users, raft, connections, channels).await;
+    serve_listener(listener, broker, users, raft, connections, channels, tls).await;
 }
 
-/// Test convenience: `serve_listener` with fresh (unshared) registries. Tests
-/// don't need the management API to see their connections, so each call gets
-/// its own empty registries.
+/// Test convenience: `serve_listener` with fresh (unshared) registries + no
+/// TLS. Tests don't need the management API to see their connections, so each
+/// call gets its own empty registries.
 pub async fn serve_listener_default(
     listener: TcpListener,
     broker: crate::broker::SharedBroker,
@@ -236,6 +295,7 @@ pub async fn serve_listener_default(
         raft,
         crate::connection_registry::new_connection_registry(),
         crate::connection_registry::new_channel_registry(),
+        None,
     )
     .await;
 }
@@ -243,7 +303,8 @@ pub async fn serve_listener_default(
 /// Accept connections on an existing listener. Exposed so tests can bind a
 /// listener on an ephemeral port and drive the real broker against it.
 /// `broker` is shared across all connections (so queues declared on one
-/// connection are visible to others).
+/// connection are visible to others). When `tls` is set, every accepted socket
+/// is wrapped in a TLS handshake before the reader/writer spawn.
 pub async fn serve_listener(
     listener: TcpListener,
     broker: crate::broker::SharedBroker,
@@ -251,6 +312,7 @@ pub async fn serve_listener(
     raft: Option<rabbit_cluster::Raft>,
     connections: crate::connection_registry::ConnectionRegistry,
     channels: crate::connection_registry::ChannelRegistry,
+    tls: Option<std::sync::Arc<rustls::ServerConfig>>,
 ) {
     loop {
         match listener.accept().await {
@@ -258,18 +320,18 @@ pub async fn serve_listener(
                 info!(%peer, "connection accepted");
                 // P0-latency: disable Nagle's algorithm for low-latency small-frame delivery.
                 let _ = sock.set_nodelay(true);
-                let (read_half, write_half) = sock.into_split();
                 let broker = broker.clone();
                 let users = users.clone();
                 let raft = raft.clone();
                 let connections = connections.clone();
                 let channels = channels.clone();
+                let tls = tls.clone();
                 let peer_host = peer.ip().to_string();
                 let peer_port = peer.port();
                 tokio::spawn(async move {
                     if let Err(e) = spawn_connection(
-                        read_half, write_half, broker, users, raft, connections, channels,
-                        peer_host, peer_port,
+                        sock, broker, users, raft, connections, channels,
+                        peer_host, peer_port, tls,
                     )
                     .await
                     {
@@ -286,10 +348,12 @@ pub async fn serve_listener(
 }
 
 /// Spawn the writer + reader for one connection and await their termination.
+/// When `tls` is `Some`, wrap `sock` in a TLS handshake first (capturing the
+/// peer identity for SASL EXTERNAL); otherwise use the raw TCP halves. Both
+/// produce boxed `AsyncRead`/`AsyncWrite` halves the reader/writer consume.
 #[allow(clippy::too_many_arguments)]
 async fn spawn_connection(
-    read_half: tokio::net::tcp::OwnedReadHalf,
-    write_half: tokio::net::tcp::OwnedWriteHalf,
+    sock: tokio::net::TcpStream,
     broker: crate::broker::SharedBroker,
     users: crate::auth_store::SharedUserStore,
     raft: Option<rabbit_cluster::Raft>,
@@ -297,7 +361,24 @@ async fn spawn_connection(
     channels: crate::connection_registry::ChannelRegistry,
     peer_host: String,
     peer_port: u16,
+    tls: Option<std::sync::Arc<rustls::ServerConfig>>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    use crate::connection::reader::ReadHalf;
+    use crate::connection::writer::WriteHalf;
+    let (read_half, write_half, peer_identity): (ReadHalf, WriteHalf, Option<String>) =
+        match tls {
+            Some(cfg) => {
+                let acceptor = tokio_rustls::TlsAcceptor::from(cfg);
+                let tls_stream = acceptor.accept(sock).await?;
+                let peer_identity = crate::tls::extract_peer_identity(&tls_stream);
+                let (rh, wh) = tokio::io::split(tls_stream);
+                (Box::new(rh), Box::new(wh), peer_identity)
+            }
+            None => {
+                let (rh, wh) = sock.into_split();
+                (Box::new(rh), Box::new(wh), None)
+            }
+        };
     let writer_config = crate::connection::writer::WriterConfig::from_env();
     let (writer_ref, writer_handle) = Actor::spawn(
         None,
@@ -321,10 +402,10 @@ async fn spawn_connection(
             channels_reg: channels,
             peer_host,
             peer_port,
+            peer_identity,
         },
     )
     .await?;
-
     // Keep the connection alive until both actors terminate (on close/error).
     let _ = tokio::join!(writer_handle, reader_handle);
     Ok(())

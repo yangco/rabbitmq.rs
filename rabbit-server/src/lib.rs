@@ -6,11 +6,13 @@
 
 pub mod amqp10;
 pub mod amqp10_config;
+pub mod access;
 pub mod broker;
 pub mod config;
 pub mod auth_store;
 pub mod channel;
 pub mod connection;
+pub mod crypto;
 pub mod connection_registry;
 pub mod content;
 pub mod management;
@@ -24,6 +26,7 @@ pub mod quorum;
 pub mod recovery;
 pub mod storage;
 pub mod stream;
+pub mod tls;
 pub mod vhost;
 
 pub use connection::writer::{ConnectionWriter, WriterMessage};

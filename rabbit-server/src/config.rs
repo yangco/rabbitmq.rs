@@ -59,6 +59,13 @@ pub struct Config {
     pub writer_flush_ms: u64,
     /// Persistence sync interval (ms).
     pub sync_interval_ms: u64,
+    /// TLS listener bind (e.g. "0.0.0.0:5671"). `None` = no TLS listener.
+    pub listeners_ssl_default: Option<String>,
+    /// TLS server options (cert/key/optional client CA). TLS is enabled when
+    /// `certfile` is non-empty. 对位: rabbitmq `ssl_options`.
+    pub ssl_options: crate::tls::SslOptions,
+    /// When true, refuse the plaintext AMQP listener (TLS-only).
+    pub ssl_disable_nontls: bool,
     /// Raw key-value map from rabbitmq.conf (for future expansion).
     pub raw: HashMap<String, String>,
 }
@@ -83,6 +90,9 @@ impl Default for Config {
             writer_batch_size: 0,
             writer_flush_ms: 1,
             sync_interval_ms: 200,
+            listeners_ssl_default: None,
+            ssl_options: crate::tls::SslOptions::default(),
+            ssl_disable_nontls: false,
             raw: HashMap::new(),
         }
     }
@@ -118,7 +128,11 @@ impl Config {
             });
 
         if let Ok(path) = &conf_path {
-            config.parse_conf_file(path);
+            // Load the master key (if configured) so `encrypted,…` values in the
+            // config file are decrypted during parse. 对位: rabbitmq decrypt at
+            // config load.
+            let master_key = crate::crypto::load_master_key();
+            config.parse_conf_file(path, master_key.as_ref());
             info!(conf = ?path, "loaded rabbitmq.conf");
         } else {
             info!("no rabbitmq.conf found; using defaults + env overrides");
@@ -131,7 +145,9 @@ impl Config {
     }
 
     /// Parse a `rabbitmq.conf` file (key = value, one per line, # comments).
-    fn parse_conf_file(&mut self, path: &std::path::Path) {
+    /// `master_key` decrypts `encrypted,…` values inline. 对位: rabbitmq.conf
+    /// parser + value decryption.
+    fn parse_conf_file(&mut self, path: &std::path::Path, master_key: Option<&[u8; 32]>) {
         let content = match std::fs::read_to_string(path) {
             Ok(c) => c,
             Err(_) => return,
@@ -143,7 +159,17 @@ impl Config {
             }
             if let Some((key, value)) = line.split_once('=') {
                 let key = key.trim().to_string();
-                let value = value.trim().to_string();
+                let value = value.trim();
+                // Decrypt `encrypted,…` values; pass plaintext through.
+                let value = match crate::crypto::maybe_decrypt(value, master_key) {
+                    Some(v) => v,
+                    None => {
+                        tracing::warn!(
+                            key = %key, "failed to decrypt config value; leaving blank"
+                        );
+                        String::new()
+                    }
+                };
                 self.raw.insert(key.clone(), value.clone());
                 self.apply_conf_key(&key, &value);
             }
@@ -168,6 +194,31 @@ impl Config {
             }
             "amqp1_0.enabled" => {
                 self.amqp10_enabled = parse_bool(value);
+            }
+            // TLS listeners + ssl_options (对位 rabbitmq ssl_options).
+            "listeners.ssl.default" => {
+                self.listeners_ssl_default = Some(format_bind(value));
+            }
+            "ssl_options.certfile" => {
+                self.ssl_options.certfile = PathBuf::from(value);
+            }
+            "ssl_options.keyfile" => {
+                self.ssl_options.keyfile = PathBuf::from(value);
+            }
+            "ssl_options.cacertfile" => {
+                self.ssl_options.cacertfile = Some(PathBuf::from(value));
+            }
+            "ssl_options.password" => {
+                self.ssl_options.password = Some(value.into());
+            }
+            "ssl_options.verify" => {
+                self.ssl_options.verify_peer = value == "verify_peer";
+            }
+            "ssl_options.fail_if_no_peer_cert" => {
+                self.ssl_options.fail_if_no_peer_cert = parse_bool(value);
+            }
+            "ssl_options.disable_nontls" => {
+                self.ssl_disable_nontls = parse_bool(value);
             }
             // Auth
             "default_user" => self.default_user = value.into(),
@@ -316,7 +367,7 @@ mod tests {
         writeln!(tmp.as_file(), "amqp1_0.enabled = false").unwrap();
         writeln!(tmp.as_file(), "heartbeat = 30").unwrap();
         let mut config = Config::default();
-        config.parse_conf_file(tmp.path());
+        config.parse_conf_file(tmp.path(), None);
         assert_eq!(config.listeners_tcp_default, "0.0.0.0:9999");
         assert_eq!(config.management_tcp_port, 19999);
         assert_eq!(config.default_user, "admin");

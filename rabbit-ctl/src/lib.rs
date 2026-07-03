@@ -99,6 +99,52 @@ async fn http_post_json(host_port: &str, path: &str, body: &str) -> Result<u16, 
         .ok_or_else(|| format!("bad status line: {status_line}"))
 }
 
+/// Encrypt `value` with the master key from `RABBITMQ_RS_MASTER_KEY_FILE` and
+/// return `encrypted,<base64>` for pasting into rabbitmq.conf. 对位:
+/// `rabbitmqctl encode`. The broker's config loader decrypts this at load.
+pub fn encode_value(value: &str) -> Result<String, String> {
+    use aes_gcm::aead::{Aead, KeyInit};
+    use aes_gcm::{Aes256Gcm, Key, Nonce};
+    use base64::Engine;
+    use rand::RngCore;
+    let key_path = std::env::var("RABBITMQ_RS_MASTER_KEY_FILE")
+        .map_err(|_| "RABBITMQ_RS_MASTER_KEY_FILE is not set".to_string())?;
+    let bytes = std::fs::read(&key_path)
+        .map_err(|e| format!("failed to read master key file {key_path}: {e}"))?;
+    let key = decode_key(&bytes).ok_or_else(|| "master key must be 32 bytes (raw or base64)".to_string())?;
+    let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(&key));
+    let mut nonce = [0u8; 12];
+    rand::rngs::OsRng.fill_bytes(&mut nonce);
+    let ct = cipher
+        .encrypt(Nonce::from_slice(&nonce), value.as_bytes())
+        .map_err(|e| format!("encrypt failed: {e}"))?;
+    let mut bundle = Vec::with_capacity(12 + ct.len());
+    bundle.extend_from_slice(&nonce);
+    bundle.extend_from_slice(&ct);
+    Ok(format!(
+        "encrypted,{}",
+        base64::engine::general_purpose::STANDARD.encode(&bundle)
+    ))
+}
+
+fn decode_key(bytes: &[u8]) -> Option<[u8; 32]> {
+    use base64::Engine;
+    if bytes.len() == 32 {
+        let mut k = [0u8; 32];
+        k.copy_from_slice(bytes);
+        return Some(k);
+    }
+    let trimmed = std::str::from_utf8(bytes).ok()?.trim();
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(trimmed.as_bytes())
+        .ok()?;
+    (decoded.len() == 32).then(|| {
+        let mut k = [0u8; 32];
+        k.copy_from_slice(&decoded);
+        k
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -75,6 +75,8 @@ struct Subscriber {
 struct ConnState {
     subscribers: HashMap<u8, Subscriber>,
     publishers: HashMap<u8, String>,
+    /// Authenticated user (set on SASL_AUTHENTICATE). Used for access checks.
+    user: Option<String>,
 }
 
 async fn handle_connection(
@@ -101,6 +103,7 @@ async fn handle_connection(
     let mut state = ConnState {
         subscribers: HashMap::new(),
         publishers: HashMap::new(),
+        user: None,
     };
     let groups = broker.read().unwrap().stream_groups.clone();
     let mut next_corr: u32 = 0;
@@ -201,6 +204,15 @@ pub async fn ensure_stream(name: &str, broker: &SharedBroker, registry: &StreamR
     }
 }
 
+/// Access check for stream operations. Streams live in the default vhost "/".
+/// Unauthenticated (user=None) → deny. 对位: rabbit_access_control on stream ops.
+fn stream_allowed(broker: &SharedBroker, user: &Option<String>, op: crate::access::Op, resource: &str) -> bool {
+    match user {
+        Some(u) => crate::access::check(&broker.read().unwrap().permissions, u, "/", op, resource),
+        None => false,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn process(
     frame: &Frame,
@@ -227,9 +239,11 @@ async fn process(
         }
         cmd::SASL_AUTHENTICATE => {
             let (mechanism, response) = command::decode_sasl_authenticate(payload);
-            let auth_ok = if mechanism == "PLAIN" { auth_plain(&response, users) } else { false };
+            let user = if mechanism == "PLAIN" { auth_plain(&response, users) } else { None };
+            let auth_ok = user.is_some();
             let auth_frame = Frame::response(cmd::SASL_AUTHENTICATE, command::encode_sasl_authenticate_response(corr, auth_ok));
             if auth_ok {
+                state.user = user;
                 vec![auth_frame, Frame::notification(cmd::TUNE, command::encode_tune(1048576, 60))]
             } else { vec![auth_frame] }
         }
@@ -237,6 +251,9 @@ async fn process(
         cmd::OPEN => { vec![Frame::response(cmd::OPEN, command::encode_open_response(corr))] }
         cmd::CREATE_STREAM => {
             let name = command::decode_stream_name(payload);
+            if !stream_allowed(broker, &state.user, crate::access::Op::Configure, &name) {
+                return vec![Frame::response(cmd::CREATE_STREAM, command::encode_simple_response(corr, code::ACCESS_REFUSED))];
+            }
             ensure_stream(&name, broker, registry).await;
             // Also replicate via metadata raft (so other nodes spawn a replica).
             let meta_raft = broker.read().unwrap().raft.clone();
@@ -272,7 +289,9 @@ async fn process(
         cmd::PUBLISH => {
             let (pid, messages) = command::decode_publish(payload);
             let stream_name = state.publishers.get(&pid).cloned().unwrap_or_default();
-            if !stream_name.is_empty() {
+            if !stream_name.is_empty()
+                && stream_allowed(broker, &state.user, crate::access::Op::Write, &stream_name)
+            {
                 if let Some(raft) = registry.read().await.get(&stream_name).cloned() {
                     let ids: Vec<u64> = messages.iter().map(|(id, _)| *id).collect();
                     for (id, body) in &messages {
@@ -291,6 +310,9 @@ async fn process(
         }
         cmd::SUBSCRIBE => {
             let (sub_id, stream, _off_type, _off, _credit, props) = command::decode_subscribe(payload);
+            if !stream_allowed(broker, &state.user, crate::access::Op::Read, &stream) {
+                return vec![Frame::response(cmd::SUBSCRIBE, command::encode_simple_response(corr, code::ACCESS_REFUSED))];
+            }
             let filter = props.iter().find(|(k, _)| k == "filter").map(|(_, v)| v.clone());
             let group = if props.iter().any(|(k, v)| k == "single active consumer" && v == "true") {
                 props.iter().find(|(k, _)| k == "name").map(|(_, v)| v.clone())
@@ -416,15 +438,17 @@ async fn process(
     }
 }
 
-fn auth_plain(response: &[u8], users: &SharedUserStore) -> bool {
-    if response.is_empty() || response[0] != 0 { return false; }
+fn auth_plain(response: &[u8], users: &SharedUserStore) -> Option<String> {
+    if response.is_empty() || response[0] != 0 { return None; }
     let rest = &response[1..];
-    let nul = match rest.iter().position(|&b| b == 0) { Some(p) => p, None => return false };
-    let user = match std::str::from_utf8(&rest[..nul]) { Ok(s) => s, Err(_) => return false };
-    let pass = match std::str::from_utf8(&rest[nul+1..]) { Ok(s) => s, Err(_) => return false };
+    let nul = rest.iter().position(|&b| b == 0)?;
+    let user = std::str::from_utf8(&rest[..nul]).ok()?.to_string();
+    let pass = std::str::from_utf8(&rest[nul + 1..]).ok()?;
     let store = users.read().unwrap();
-    match store.get(user) {
-        Some(u) => u.password == pass,
-        None => false,
+    let u = store.get(&user)?;
+    if crate::auth_store::verify_password(pass, &u.password) {
+        Some(user)
+    } else {
+        None
     }
 }

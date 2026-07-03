@@ -36,7 +36,7 @@ async fn http(method: &str, host: &str, path: &str, body: Option<&str>) -> HttpR
     let body = body.unwrap_or("");
     let req = format!(
         "{method} {path} HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\n\
-         Content-Length: {len}\r\nConnection: close\r\n\r\n{body}",
+         Content-Length: {len}\r\nAuthorization: Basic Z3Vlc3Q6Z3Vlc3Q=\r\nConnection: close\r\n\r\n{body}",
         len = body.len()
     );
     sock.write_all(req.as_bytes()).await.unwrap();
@@ -85,7 +85,7 @@ async fn start() -> Harness {
     let amqp_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let amqp_port = amqp_listener.local_addr().unwrap().port();
     tokio::spawn(async move {
-        serve_listener(amqp_listener, broker, users, None, connections, channels).await;
+        serve_listener(amqp_listener, broker, users, None, connections, channels, None).await;
     });
 
     // Let both listeners arm.

@@ -13,11 +13,15 @@ USAGE:
     rabbit-ctl cluster-status --target <host:port>
     rabbit-ctl list-queues --target <host:port>
     rabbit-ctl list-exchanges --target <host:port>
+    rabbit-ctl encode <value>
 
   join-cluster      Ask a running broker to add this node to its Raft metadata group.
   cluster-status    Show the cluster's Raft state, leader, and voters.
   list-queues       List all queues with live message counts.
   list-exchanges    List all exchanges.
+  encode            Encrypt a value with the master key (RABBITMQ_RS_MASTER_KEY_FILE)
+                    and print `encrypted,<base64>` for pasting into rabbitmq.conf.
+                    对位: `rabbitmqctl encode`.
 
 OPTIONS:
   --target <host:port>   Management API address (default 15672).
@@ -107,6 +111,17 @@ async fn main() -> ExitCode {
         "--help" | "-h" | "help" => {
             print!("{USAGE}");
             return ExitCode::SUCCESS;
+        }
+        "encode" => {
+            let value = args.get(1).cloned().unwrap_or_default();
+            if value.is_empty() {
+                Err(format!("encode needs a value\n\n{USAGE}"))
+            } else {
+                match rabbit_ctl::encode_value(&value) {
+                    Ok(s) => { println!("{s}"); Ok(()) }
+                    Err(e) => Err(e),
+                }
+            }
         }
         other => Err(format!("unknown command: {other}\n\n{USAGE}")),
     };

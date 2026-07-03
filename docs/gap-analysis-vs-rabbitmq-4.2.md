@@ -69,11 +69,12 @@
 
 | 能力 | 状态 | 说明 / 证据 |
 |---|---|---|
-| TLS / mTLS | ❌ | 纯 TCP，无 rustls/openssl；AMQP/Stream/管理端口全明文 |
-| X.509 证书认证 | ❌ | SASL 仅 PLAIN/AMQPLAIN；EXTERNAL 被拒（`connection/auth.rs`） |
-| 配置加密值 | ❌ | 密码明文存（`auth_store.rs`） |
-| CORS 加固 | ❌ | 管理 API 无 CORS、无认证，绑 `0.0.0.0:15672` |
-| 用户/权限/vhost 隔离 | 🟡 | 有 guest/guest（SASL PLAIN，administrator tag）；users/permissions/vhosts 现为完整管理实体（HTTP CRUD + 共享 store）；**但** vhost 不是真命名空间（队列/交换仍全局）、权限正则未在操作上强制校验、API 本身仍无认证 |
+| TLS / mTLS | ✅ | rustls + tokio-rustls；`tls.rs` `build_server_config`（PEM cert/key + 可选 client CA → mTLS）。AMQP 0-9-1 监听器支持 `listeners.ssl.default` + `ssl_options.*`；`ConnectionReader`/`Writer` 泛化为 boxed `AsyncRead`/`AsyncWrite` 半边承载 TLS 或裸 TCP；peer 证书 CN/SAN 经 `x509-parser` 抽取。`tls.rs` + `tests/tls_handshake.rs`（rustls 客户端握手 + Connection.Start）|
+| X.509 证书认证 | ✅ | SASL `EXTERNAL`：mTLS peer 证书 CN/SAN → 用户名（`connection/auth.rs authenticate(..., peer_identity)`）；mTLS 时 reader 通告 `PLAIN AMQPLAIN EXTERNAL`。`extract_peer_identity`（SAN 优先，CN 回退）|
+| 配置加密值 | ✅ | AES-256-GCM（`crypto.rs`）；`encrypted,<b64 nonce‖ct>` 值在 `Config::load` 用 `RABBITMQ_RS_MASTER_KEY_FILE` 主密钥解密；`rabbit-ctl encode` 对位 `rabbitmqctl encode`。`tests/config_encrypt.rs` |
+| 密码哈希 | ✅ | `$sha256$<salt>$<hash>`（`auth_store hash_password`/`verify_password`，8 字节随机 salt + 常量时间比较）；AMQP + Stream 鉴权走 `verify_password` |
+| CORS 加固 | ✅ | 管理 API `tower-http` `CorsLayer`（permissive）+ Basic 认证 middleware（`verify_password` + management/monitoring/administrator tag，whoami 例外）。`tests/management_auth.rs`（401/200/CORS 预检）|
+| 用户/权限/vhost 隔离 | ✅ | configure/write/read 正则在 channel 声明/发布/消费/get/bind 上强制校验（`access.rs`，403 ACCESS_REFUSED）；`ConnectionOpen` 校验 `has_vhost_access` + vhost 存在（530 NOT_ALLOWED）；Stream 的 CREATE_STREAM/PUBLISH/SUBSCRIBE 同样门控。**仍**：vhost 不是真命名空间（队列/交换仍全局，单逻辑命名空间 "/")；AMQP 1.0 SASL codec 延后（继承 TLS 传输，身份走 mTLS CN）。`tests/auth_permissions.rs` |
 
 ## 8. 管理与运维
 

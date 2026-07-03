@@ -16,7 +16,10 @@ use amqp_codec::frame::Frame;
 use bytes::BytesMut;
 use ractor::{Actor, ActorProcessingErr, ActorRef};
 use tokio::io::AsyncWriteExt;
-use tokio::net::tcp::OwnedWriteHalf;
+
+/// The write half of a connection — a raw TCP half or a TLS half, boxed so the
+/// writer is agnostic to transport. Set by `spawn_connection`.
+pub type WriteHalf = Box<dyn tokio::io::AsyncWrite + Unpin + Send>;
 
 /// Messages accepted by the connection writer.
 #[allow(clippy::large_enum_variant)] // actor messages flow through a channel (heap-allocated anyway)
@@ -74,13 +77,13 @@ pub struct ConnectionWriter;
 
 /// Inputs to start a writer.
 pub struct WriterArgs {
-    pub write_half: OwnedWriteHalf,
+    pub write_half: WriteHalf,
     pub config: WriterConfig,
 }
 
 /// Per-connection writer state.
 pub struct WriterState {
-    write_half: OwnedWriteHalf,
+    write_half: WriteHalf,
     config: WriterConfig,
     /// Accumulated frame buffer.
     buf: BytesMut,
@@ -190,7 +193,7 @@ mod tests {
             None,
             ConnectionWriter,
             WriterArgs {
-                write_half: server_write,
+                write_half: Box::new(server_write),
                 config: WriterConfig { batch_size: 0, flush_interval: Duration::from_millis(1) },
             },
         )
@@ -221,7 +224,7 @@ mod tests {
             None,
             ConnectionWriter,
             WriterArgs {
-                write_half: server_write,
+                write_half: Box::new(server_write),
                 config: WriterConfig { batch_size: 10, flush_interval: Duration::from_millis(50) },
             },
         )
@@ -261,7 +264,7 @@ mod tests {
             None,
             ConnectionWriter,
             WriterArgs {
-                write_half: server_write,
+                write_half: Box::new(server_write),
                 // Flush every 3 frames.
                 config: WriterConfig { batch_size: 3, flush_interval: Duration::from_secs(60) },
             },
