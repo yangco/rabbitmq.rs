@@ -147,8 +147,11 @@ def bench_fanout(num_consumers=3, count=5000):
     def run_consumer(idx):
         c = connect()
         cc = c.channel()
-        result = cc.queue_declare(queue='', exclusive=True)
-        qn = result.method.queue
+        # Quorum-only broker rejects exclusive queues — use a named durable
+        # queue per consumer + purge, then bind to the fanout exchange.
+        qn = f'perf_fanout_c{idx}'
+        cc.queue_declare(queue=qn, durable=True)
+        cc.queue_purge(queue=qn)
         cc.queue_bind(exchange=EX, queue=qn)
         got = [0]
         start = [None]
