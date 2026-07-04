@@ -5,6 +5,50 @@
 
 use crate::types::{encode, DecodeError, Value};
 
+/// Extract the selector-filter string + no-local flag from an Attach source
+/// value. The source is `Described(0x28, List)`; field 7 is the filter map
+/// (`Described(0x468C, Map)` of name → described filter). Recognizes
+/// `apache.org:selector-filter:1.0` (0x468D, value=str) + `no-local`
+/// (0x468E). AMQP 1.0 §3.5.3 / §3.4. 对位: rabbit_amqp1_0_filter.
+pub fn extract_filter(source: &Value) -> (Option<String>, bool) {
+    let (_, inner) = match source.as_described() {
+        Some(d) => d,
+        None => return (None, false),
+    };
+    let list = match inner.as_list() {
+        Some(l) => l,
+        None => return (None, false),
+    };
+    let filter_val = match list.get(7) {
+        Some(v) => v,
+        None => return (None, false),
+    };
+    let (_, filter_map) = match filter_val.as_described() {
+        Some(d) => d,
+        None => return (None, false),
+    };
+    let entries = match filter_map.as_map() {
+        Some(m) => m,
+        None => return (None, false),
+    };
+    let mut selector = None;
+    let mut no_local = false;
+    for (_name, v) in entries {
+        if let Some((code, inner)) = v.as_described() {
+            match code.as_ulong().unwrap_or(0) {
+                c if c == desc::SELECTOR_FILTER => {
+                    if let Value::Str(s) = inner {
+                        selector = Some(s.clone());
+                    }
+                }
+                c if c == desc::NO_LOCAL => no_local = true,
+                _ => {}
+            }
+        }
+    }
+    (selector, no_local)
+}
+
 /// Descriptor codes for AMQP 1.0 performatives (AMQP 1.0 §2.4-2.7).
 pub mod desc {
     // Connection
@@ -29,6 +73,20 @@ pub mod desc {
     pub const REJECTED: u64 = 0x25;
     pub const RELEASED: u64 = 0x26;
     pub const MODIFIED: u64 = 0x27;
+    // Message sections — AMQP 1.0 §3.2.1.
+    pub const HEADER: u64 = 0x70;
+    pub const DELIVERY_ANNOTATIONS: u64 = 0x71;
+    pub const MESSAGE_ANNOTATIONS: u64 = 0x72;
+    pub const PROPERTIES: u64 = 0x73;
+    pub const APPLICATION_PROPERTIES: u64 = 0x74;
+    pub const DATA: u64 = 0x75;
+    pub const AMQP_SEQUENCE: u64 = 0x76;
+    pub const AMQP_VALUE: u64 = 0x77;
+    pub const FOOTER: u64 = 0x78;
+    // Source/Target map fields + filter codes — AMQP 1.0 §3.5.
+    pub const FILTER: u64 = 0x0000_0468C;
+    pub const SELECTOR_FILTER: u64 = 0x0000_0468D;
+    pub const NO_LOCAL: u64 = 0x0000_0468E;
 }
 
 /// Performative types decoded from a frame body.
@@ -304,7 +362,10 @@ impl DeliveryState {
 // ── Typed encode helpers for outbound performatives ────────────────────────
 
 /// Encode a Transfer performative + append payload as the message body.
-/// `settled=true` means pre-settled (no Disposition expected back).
+/// `settled=true` means pre-settled (no Disposition expected back). `more=true`
+/// marks this as a continuation frame of a multi-frame transfer (AMQP 1.0
+/// §3.2); the recipient must accumulate payload until a frame with `more=false`.
+#[allow(clippy::too_many_arguments)]
 pub fn encode_transfer_frame(
     channel: u16,
     handle: u32,
@@ -313,8 +374,10 @@ pub fn encode_transfer_frame(
     payload: &[u8],
     settled: bool,
     message_format: u32,
+    more: bool,
 ) -> Vec<u8> {
-    // Transfer fields: handle, delivery_id, delivery_tag, message_format, settled
+    // Transfer fields: handle, delivery_id, delivery_tag, message_format,
+    // settled, more (indices 0..=5).
     let mut perf_body = Vec::new();
     encode_performative(desc::TRANSFER, &[
         Value::Uint(handle),
@@ -322,6 +385,7 @@ pub fn encode_transfer_frame(
         Value::Binary(delivery_tag.to_vec()),
         Value::Uint(message_format),
         Value::Bool(settled),
+        Value::Bool(more),
     ], &mut perf_body);
     // The payload is appended directly after the performative body.
     perf_body.extend_from_slice(payload);

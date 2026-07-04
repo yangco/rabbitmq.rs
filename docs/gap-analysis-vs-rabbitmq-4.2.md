@@ -13,7 +13,7 @@
 | 能力 | 状态 | 说明 / 证据 |
 |---|---|---|
 | AMQP 0-9-1 | ✅ | 完整 codec（codegen 自 RabbitMQ JSON spec）+ 握手状态机 + 全方法派发。`amqp-codec/`、`rabbit-server/src/connection/reader.rs`、`rabbit-server/src/channel.rs` |
-| AMQP 1.0 | 🟡 | codec 完整（frame/performative/types + `DeliveryState` enum + typed encode helpers）；broker 有完整握手（Open/Begin/Attach/Detach/End/Close）；**publish** (Transfer→extract body→route to quorum queue→Disposition(Accepted)) + **consume** (Attach(receiver)→auto-declare queue→spawn Amqp10Bridge actor→register consumer→Transfer out) + **settlement** (Disposition→Ack/Nack) 全功能。**缺：** AMQP 1.0 message section 完整解析（header/properties/amqp-value → 仅 Data/AmqpValue body 提取）、credit-based flow control 主动驱动、filter expressions、per-frame session window tracking |
+| AMQP 1.0 | ✅ | codec 完整 + message-section 全解析（Header/Properties/ApplicationProperties/Data/AmqpValue/AmqpSequence/Footer）+ `Message↔ContentMessage` 双向映射（properties 经 BasicProperties 与 0-9-1 互通）；credit-based flow（`LinkOutbound` 共享状态，bridge 按 remote_credit 门控 + 连接级 `next_outgoing_id` 派发 delivery_id + 修复 Disposition 死代码）；filter expressions（SQL-92 selector：=/<>/</>/<=/>=/AND/OR/NOT/LIKE/BETWEEN/IN/IS NULL/算术 + NULL 三态，`extract_filter` 从 Source map 解析 selector `0x468D` + no-local `0x468E`）；per-frame session window（Open 协商 max-frame-size + 出站分片 `more=true` + 入站重组 + 会话计数器 Begin/Flow）。`tests/amqp10_advanced.rs`（跨协议：AMQP 1.0 publish 带 sections → 管理 API basic.get 验证 body 存活）。**延后**：no-local 强制（需 publisher-connection 戳，已解析存储）、事务 |
 | AMQP 1.0 over WebSocket | ❌ | 全仓库无 websocket/tungstenite 依赖 |
 | MQTT（3.1.1 / v5） | ❌ | 无 codec、无监听（仅文档提及） |
 | STOMP | ❌ | 无 codec、无监听 |

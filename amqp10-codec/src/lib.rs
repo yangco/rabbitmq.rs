@@ -4,6 +4,7 @@
 //! AMQP 1.0 §2 Type Encoding + §2.3 Frame Format + §2.4-2.7 Performatives.
 
 pub mod frame;
+pub mod message;
 pub mod performative;
 pub mod types;
 
