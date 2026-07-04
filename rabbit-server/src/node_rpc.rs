@@ -267,6 +267,15 @@ impl ForwardingRaft {
         !self.raft.store().configured().await
     }
 
+    /// `(total len, per-priority counts)` read directly from the local SM — no
+    /// raft round-trip. Offloads monitoring/stats reads off the raft path. On a
+    /// follower this is the last-applied state (slightly stale); strongly-
+    /// consistent reads still go through [`submit`](Self::submit). 对位:
+    /// rabbit_fifo:len/1 + priority_lengths.
+    pub async fn stats(&self) -> (usize, Vec<(u8, usize)>) {
+        self.raft.store().stats().await
+    }
+
     /// Submit through the raft group, forwarding to the leader if this node is
     /// not it. Signature matches `QuorumRaft::submit` so call sites are
     /// unchanged when the field type swaps to `ForwardingRaft`.

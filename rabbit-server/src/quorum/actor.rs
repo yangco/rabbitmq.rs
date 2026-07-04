@@ -716,15 +716,10 @@ impl Actor for QuorumQueue {
                 Self::pump_deliveries(state).await;
             }
             QueueMessage::Delete { reply } => {
-                // Message count from the SM (best-effort Stats query; ignore errors).
-                let count = match state
-                    .raft
-                    .submit(rabbit_quorum_queue::QuorumCommand::QueryStats)
-                    .await
-                {
-                    Ok(rabbit_quorum_queue::ApplyOutcome::Stats { len, .. }) => len as u32,
-                    _ => 0,
-                };
+                // Pre-delete count: direct SM read (no raft round-trip). The
+                // delete itself is broker-local (the queue is stopping); only
+                // the count is a read. 对位: read offload for stats.
+                let count = state.raft.stats().await.0 as u32;
                 if let Some(chan) = reply {
                     let _ = chan.send_message(ChannelMessage::QueueOpResult {
                         method: AmqpMethod::QueueDeleteOk(
@@ -741,14 +736,9 @@ impl Actor for QuorumQueue {
                 myself2.stop(None);
             }
             QueueMessage::Purge { reply } => {
-                let count = match state
-                    .raft
-                    .submit(rabbit_quorum_queue::QuorumCommand::QueryStats)
-                    .await
-                {
-                    Ok(rabbit_quorum_queue::ApplyOutcome::Stats { len, .. }) => len as u32,
-                    _ => 0,
-                };
+                // Pre-purge count via direct SM read; the Purge itself still
+                // commits via raft (it's a write). 对位: read offload for count.
+                let count = state.raft.stats().await.0 as u32;
                 if let Err(e) = state
                     .raft
                     .submit(rabbit_quorum_queue::QuorumCommand::Purge)
@@ -775,19 +765,11 @@ impl Actor for QuorumQueue {
                 Self::pump_deliveries(state).await;
             }
             QueueMessage::StatsQuery { reply } => {
-                // Forward to the SM's QueryStats (raft-replicated read) and
-                // surface the priority counts. Errors → empty stats.
-                let stats = match state
-                    .raft
-                    .submit(rabbit_quorum_queue::QuorumCommand::QueryStats)
-                    .await
-                {
-                    Ok(rabbit_quorum_queue::ApplyOutcome::Stats { len, priority_lengths }) => {
-                        QueueStats { len, priority_lengths }
-                    }
-                    _ => QueueStats { len: 0, priority_lengths: Vec::new() },
-                };
-                let _ = reply.send(stats);
+                // Direct SM read — no raft round-trip, no mailbox-blocking
+                // client_write. Monitoring/stats reads are stale-ok. 对位: §6
+                // read-path separation (stats off the raft log).
+                let (len, priority_lengths) = state.raft.stats().await;
+                let _ = reply.send(QueueStats { len, priority_lengths });
             }
         }
         Ok(())

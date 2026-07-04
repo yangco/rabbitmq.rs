@@ -27,6 +27,22 @@ static NEXT_SUB_GLOBAL: AtomicU64 = AtomicU64::new(1);
 
 pub const DEFAULT_STREAM_BIND: &str = "0.0.0.0:5552";
 
+/// Per-subscriber prefetch window floor. `stream.read_ahead` config (default
+/// 200); overridable via `RABBITMQ_RS_STREAM_READ_AHEAD` for tests. 对位:
+/// RabbitMQ `stream.read_ahead`.
+fn stream_read_ahead() -> usize {
+    crate::config::Config::load()
+        .raw
+        .get("stream.read_ahead")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or_else(|| {
+            std::env::var("RABBITMQ_RS_STREAM_READ_AHEAD")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(200)
+        })
+}
+
 /// Start the Stream listener. `registry` is the process-wide map of stream
 /// raft handles (shared across connections); `broker` is used for CREATE_STREAM
 /// (metadata raft DeclareStream + stream raft seed/join).
@@ -64,11 +80,18 @@ pub async fn serve_stream(
 /// One subscriber entry.
 struct Subscriber {
     stream: String,
+    /// Last DELIVERED offset + 1 (advances only on deliver). 对位: subscriber
+    /// cursor. Previously advanced past the whole scan window (a skip bug).
     offset: u64,
     filter: Option<String>,
     global_id: u64,
     /// consumer_name when single-active-consumer is enabled.
     group: Option<String>,
+    /// How far the prefetch has scanned into the log. `offset ≤ next_scan_offset`.
+    next_scan_offset: u64,
+    /// Prefetched, filter-matching records ready for the next CREDIT. Read-ahead
+    /// window: refilled when it drops below `read_ahead`. 对位: stream.read_ahead.
+    prefetch: Vec<rabbit_stream::types::StreamRecord>,
 }
 
 /// Per-connection state: subscriber cursors + publisher mapping.
@@ -77,6 +100,8 @@ struct ConnState {
     publishers: HashMap<u8, String>,
     /// Authenticated user (set on SASL_AUTHENTICATE). Used for access checks.
     user: Option<String>,
+    /// Per-subscriber prefetch window floor (`stream.read_ahead`, default 200).
+    read_ahead: usize,
 }
 
 async fn handle_connection(
@@ -104,6 +129,7 @@ async fn handle_connection(
         subscribers: HashMap::new(),
         publishers: HashMap::new(),
         user: None,
+        read_ahead: stream_read_ahead(),
     };
     let groups = broker.read().unwrap().stream_groups.clone();
     let mut next_corr: u32 = 0;
@@ -332,6 +358,8 @@ async fn process(
             }
             state.subscribers.insert(sub_id, Subscriber {
                 stream, offset: start, filter, global_id, group,
+                next_scan_offset: start,
+                prefetch: Vec::new(),
             });
             vec![Frame::response(cmd::SUBSCRIBE, command::encode_simple_response(corr, code::OK))]
         }
@@ -342,6 +370,7 @@ async fn process(
         }
         cmd::CREDIT => {
             let (sub_id, credit) = command::decode_credit(payload);
+            let read_ahead = state.read_ahead;
             if let Some(sub) = state.subscribers.get_mut(&sub_id) {
                 // Single-active-consumer: only the front of the group delivers.
                 if let Some(ref name) = sub.group {
@@ -356,54 +385,68 @@ async fn process(
                         return vec![];
                     }
                 }
-                let stream = &sub.stream;
-                let offset = &mut sub.offset;
-                let filter_str = &sub.filter;
-                // Try parsing the filter as a SQL expression (property filtering);
-                // fall back to body-contains for non-SQL filters.
+                let stream = sub.stream.clone();
+                let filter_str = sub.filter.clone();
+                // Try parsing the filter as a SQL expression (property
+                // filtering); fall back to body-contains for non-SQL filters.
                 let sql_expr = filter_str
                     .as_ref()
                     .and_then(|f| rabbit_stream::filter::FilterExpr::parse(f));
-                if let Some(raft) = registry.read().await.get(stream).cloned() {
-                    let scan_max = (credit as usize) * 20 + 20;
-                    let records = raft.store().read_from(*offset, scan_max).await;
 
-                    // Bloom pre-check: if the filter expression's conditions are
-                    // definitely absent from the entire batch, skip it.
-                    if let Some(ref expr) = sql_expr {
-                        let mut bloom = rabbit_stream::filter::BloomFilter::new();
-                        for rec in &records {
-                            for (k, v) in &rec.filter_values {
-                                bloom.insert(k, v);
+                if let Some(raft) = registry.read().await.get(&stream).cloned() {
+                    let next_offset = raft.store().next_offset().await;
+
+                    // ── Prefetch refill: read ahead so CREDIT serves from the
+                    //    buffer. Filter is applied at refill so `prefetch` holds
+                    //    only matching records. `next_scan_offset` tracks how far
+                    //    we've scanned; `offset` tracks last DELIVERED. §3.3.
+                    while sub.prefetch.len() < read_ahead && sub.next_scan_offset < next_offset {
+                        let want = read_ahead.max(credit as usize * 4);
+                        let window = raft.store().read_from(sub.next_scan_offset, want).await;
+                        if window.is_empty() {
+                            break;
+                        }
+                        // Bloom pre-check: skip an entire batch whose filter
+                        // values are definitely absent.
+                        if let Some(ref expr) = sql_expr {
+                            let mut bloom = rabbit_stream::filter::BloomFilter::new();
+                            for rec in &window {
+                                for (k, v) in &rec.filter_values {
+                                    bloom.insert(k, v);
+                                }
+                            }
+                            if !bloom.might_contain_all(expr) {
+                                sub.next_scan_offset = window.last().unwrap().offset + 1;
+                                continue;
                             }
                         }
-                        if !records.is_empty() && !bloom.might_contain_all(expr) {
-                            // Entire batch can be skipped.
-                            *offset = records.last().unwrap().offset + 1;
-                            return vec![];
+                        for rec in &window {
+                            let matches = match (&sql_expr, &filter_str) {
+                                (Some(expr), _) => expr.matches(&rec.filter_values),
+                                (None, Some(f)) => rec.body.windows(f.len()).any(|w| w == f.as_bytes()),
+                                (None, None) => true,
+                            };
+                            if matches {
+                                sub.prefetch.push(rec.clone());
+                            }
                         }
+                        sub.next_scan_offset = window.last().unwrap().offset + 1;
                     }
 
-                    let mut bodies = Vec::new();
-                    let mut first_off = None;
-                    for rec in &records {
-                        let matches = match (&sql_expr, filter_str) {
-                            (Some(expr), _) => expr.matches(&rec.filter_values),
-                            (None, Some(f)) => rec.body.windows(f.len()).any(|w| w == f.as_bytes()),
-                            (None, None) => true,
-                        };
-                        if matches {
-                            if first_off.is_none() { first_off = Some(rec.offset); }
-                            bodies.push(rec.body.to_vec());
-                            if bodies.len() >= credit as usize { break; }
-                        }
-                    }
-                    if let Some(last) = records.last() {
-                        *offset = last.offset + 1;
-                    }
-                    if !bodies.is_empty() {
-                        return vec![Frame::notification(cmd::DELIVER,
-                            command::encode_deliver(sub_id, first_off.unwrap(), &bodies))];
+                    // ── Drain up to `credit` matching records FROM the prefetch
+                    //    buffer. `offset` advances to the last DELIVERED record
+                    //    (fixes the prior skip bug where it jumped past the whole
+                    //    scan window).
+                    let take = (credit as usize).min(sub.prefetch.len());
+                    let delivered: Vec<_> = sub.prefetch.drain(..take).collect();
+                    if let Some(last) = delivered.last() {
+                        sub.offset = last.offset + 1;
+                        let bodies: Vec<Vec<u8>> = delivered.iter().map(|r| r.body.to_vec()).collect();
+                        let first_off = delivered.first().unwrap().offset;
+                        return vec![Frame::notification(
+                            cmd::DELIVER,
+                            command::encode_deliver(sub_id, first_off, &bodies),
+                        )];
                     }
                 }
             }

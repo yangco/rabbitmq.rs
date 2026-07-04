@@ -62,8 +62,8 @@
 | 能力 | 状态 | 说明 / 证据 |
 |---|---|---|
 | Lazy Queue | ❌ | 随 classic 删除；quorum 总是落盘（算"天然 lazy"，但无 `x-queue-mode=lazy` 显式模式） |
-| Quorum 日志读取卸载到 channel | ❌ | **所有操作走单 `QuorumQueue` actor 的 `raft.submit` 串行点**，读写未分离（吞吐瓶颈）。`quorum/actor.rs` |
-| Stream read-ahead（`stream.read_ahead`） | ❌ | `stream/mod.rs` 是内存 `Vec` 全扫描，无预取 |
+| Quorum 日志读取卸载 | 🟡 | stats 读（`StatsQuery`/`Delete`/`Purge` 计数）改为直接读 SM（`QuorumStore::stats()`/`ForwardingRaft::stats()`），不再提交 raft、不阻塞 mailbox；监控/管理轮询零日志放大。**仍**：`Deliver`/`Settle`/`CheckoutOne` 是写，按 raft 序列化是 failover 正确性要求；写批量化（多 Enqueue 合并一次 raft submit）延后 |
+| Stream read-ahead（`stream.read_ahead`） | ✅ | 每订阅者 `prefetch` 缓冲 + `next_scan_offset`，CREDIT 命中缓冲（即时），低水位时补货读窗口；**修复 CREDIT offset-skip bug**（offset 只推进到已投递，不再跳过整个扫描窗丢消息）。`stream.read_ahead` 配置（默认 200）。`tests/stream_readahead.rs`（credit=1 收全 N 条）|
 
 ## 7. 安全
 

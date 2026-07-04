@@ -229,6 +229,24 @@ impl QuorumStore {
         self.inner.read().await.sm.priority_lengths()
     }
 
+    /// `(total len, per-priority counts)` read directly from the SM under its
+    /// read lock — no raft round-trip. For monitoring / management stats reads
+    /// (`StatsQuery`, queue depth) that don't need to commit to the raft log.
+    /// On a follower this is the last-applied state (slightly stale). 对位:
+    /// the SM is the source of truth for applied state.
+    pub async fn stats(&self) -> (usize, Vec<(u8, usize)>) {
+        let inner = self.inner.read().await;
+        let priority_lengths = inner.sm.priority_lengths();
+        let len = priority_lengths.iter().map(|(_, n)| n).sum();
+        (len, priority_lengths)
+    }
+
+    /// Total messages in the queue (sum of priority bucket counts), direct SM
+    /// read. 对位: `rabbit_fifo:len/1`.
+    pub async fn len(&self) -> usize {
+        self.inner.read().await.sm.priority_lengths().iter().map(|(_, n)| n).sum()
+    }
+
     /// True when the store holds no applied log (first boot). Used to decide
     /// whether a Raft group needs `initialize` (a freshly opened store does; a
     /// reopened one already has the group and must NOT re-initialize).
