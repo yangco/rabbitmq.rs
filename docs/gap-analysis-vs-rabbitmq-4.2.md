@@ -33,7 +33,7 @@
 |---|---|---|
 | 四种 Exchange（direct/fanout/topic/headers） | ✅ | `rabbit-core/src/metadata.rs`：`route()`（direct/fanout/topic + 默认交换按队列名）+ `route_with_headers()`（headers `x-match` all/any）+ topic `*`/`#` 匹配；含单测 |
 | Stream SQL 过滤 + Bloom filter | ✅ | `FilterExpr` 解析 `key = 'value' AND ...`，`BloomFilter` 批次级跳过（FNV-1a k=3），body-contains 回退。`rabbit-stream/src/filter.rs` |
-| AMQP 1.0 filter expressions | ❌ | 无 application-properties 过滤；`amqp10/mod.rs` 的 Attach 忽略 filter 字段 |
+| AMQP 1.0 filter expressions | ✅ | SQL-92 selector（=/<>/</>/<=/>=/AND/OR/NOT/LIKE/BETWEEN/IN/IS NULL/算术 + NULL 三态）+ no-local，从 Attach Source map 解析（selector `0x468D`/no-local `0x468E`），bridge 投递前求值。`amqp10/selector.rs` |
 
 ## 4. 可靠性保证
 
